@@ -9125,7 +9125,16 @@ impl HostList {
         let host = host()?;
         let (buffer, data) = self.upload(host, size)?;
         let at = data as usize;
-        self.defer_host_read(read.0, read.1.saturating_sub(read.0), move || fill(at));
+        // A step that reads no title memory must still be a blocker: a
+        // submission that walks only the blockers (`run_deferred`'s
+        // `skip_refreshes`) would never run it, and the card would read
+        // whatever the pooled buffer held before (a stale remap table, old
+        // index bytes under a structure build: a page fault).
+        if read.1 > read.0 {
+            self.defer_host_read(read.0, read.1 - read.0, move || fill(at));
+        } else {
+            self.defer_host(move || fill(at));
+        }
         Some(buffer)
     }
 

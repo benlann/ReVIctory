@@ -2775,6 +2775,32 @@ impl State {
                         }
                         continue;
                     }
+                    if srv
+                        && (victory_shader::emit::SLOT_TLAS_BASE..=victory_shader::emit::SLOT_TLAS_MAX)
+                            .contains(&slot)
+                    {
+                        // Ours (`VICTORY_HW_RT=1`, only there in a
+                        // translation): the host structure of the console
+                        // structure whose address is in the descriptor the
+                        // title's table holds there (an empty structure until
+                        // it is built: every ray misses). (Port of
+                        // VIctory-NVIDIA PR #3706.)
+                        let console_va = t
+                            .host
+                            .ray_queries
+                            .tlas_srvs
+                            .iter()
+                            .find(|&&(s, _, _)| s == slot)
+                            .map_or(0, |&(_, table, dword)| self.view_address(compute, table, dword));
+                        let gpu = crate::hwrt::tlas_gpu_va(list, console_va);
+                        if gpu == 0 {
+                            once!(slot, "a ray query without hardware ray tracing on the card (no DXR 1.1): the dispatch is dropped");
+                            return false;
+                        }
+                        // (`tlas_gpu_va` keeps the host structure on the list.)
+                        self.set_root_view(list, compute, param, RootKind::Srv, gpu);
+                        continue;
+                    }
                     let tabled = srv && crate::pipeline::host::bounded_root_srvs();
                     let Some(&Root::View(address)) = self.roots_ref(compute).get(usize::from(slot))
                     else {
@@ -4321,6 +4347,11 @@ impl State {
                 // The parameter no longer holds what `bind` gave it.
                 self.host_args[1].forget(param);
             }
+        }
+        if crate::hwrt::requested()
+            && let Some(s) = p.stages.first()
+        {
+            crate::hwrt::note_dispatch(&s.translated().host.ray_queries);
         }
         #[cfg(feature = "diagnostics")]
         let rt = self.rt_begin(list, p);

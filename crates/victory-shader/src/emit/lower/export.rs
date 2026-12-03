@@ -560,6 +560,10 @@ impl<'a> Lower<'a> {
                 .ok_or_else(|| unsupported(offset, "a lane-mask join of an untracked mask"))?;
             let mut incoming = Vec::new();
             for (n, &q) in p.blocks[b].preds.iter().enumerate() {
+                // (a lifted query's header has no back edge left)
+                if self.rq.by_header.contains_key(&b) && self.rq.skipped_blocks.contains(&q) {
+                    continue;
+                }
                 let Some(qb) = self.tail[q] else { continue };
                 let qb = self.edges.get(&(q, b)).copied().unwrap_or(qb);
                 let x = self.boolean(args[n], qb).map_err(|w| unsupported(offset, w))?;
@@ -609,6 +613,9 @@ impl<'a> Lower<'a> {
                     .any(|a| matches!(self.vals.get(a), Some(Val::I32(_))));
             let mut incoming = Vec::new();
             for (n, &q) in p.blocks[b].preds.iter().enumerate() {
+                if self.rq.by_header.contains_key(&b) && self.rq.skipped_blocks.contains(&q) {
+                    continue;
+                }
                 let Some(qb) = self.tail[q] else { continue };
                 let qb = self.edges.get(&(q, b)).copied().unwrap_or(qb);
                 let arg = phi.args[n];
@@ -684,6 +691,22 @@ impl<'a> Lower<'a> {
                 incoming.push((x, qb));
             }
             self.s.m.set_phi(v, incoming);
+        }
+        // A merged query's selector: which query brought each edge (none: a miss).
+        for (midx, phi_v) in std::mem::take(&mut self.rq_merge_phis) {
+            let mq = &self.rq.merged_queries[midx];
+            let b = mq.merge_block;
+            let mut incoming = Vec::new();
+            for (n, &q) in p.blocks[b].preds.iter().enumerate() {
+                if self.rq.by_header.contains_key(&b) && self.rq.skipped_blocks.contains(&q) {
+                    continue;
+                }
+                let Some(qb) = self.tail[q] else { continue };
+                let qb = self.edges.get(&(q, b)).copied().unwrap_or(qb);
+                let tag = mq.pred_query[n].map_or(u32::MAX, |qi| qi as u32);
+                incoming.push((self.s.m.i32(tag), qb));
+            }
+            self.s.m.set_phi(phi_v, incoming);
         }
         for (phi, incoming) in std::mem::take(&mut self.counters).into_values() {
             self.s.m.set_phi(phi, incoming);

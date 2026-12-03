@@ -775,6 +775,7 @@ mod tests {
             }
         };
         let ps = super::HostShader {
+            ray_queries: Default::default(),
             stage: crate::HwStage::Ps,
             dxil: constant_color(),
             user_data: Vec::new(),
@@ -787,6 +788,7 @@ mod tests {
         };
         let file = |var: &str, stage| {
             std::env::var(var).ok().map(|p| super::HostShader {
+                ray_queries: Default::default(),
                 stage,
                 dxil: std::fs::read(p).unwrap(),
                 user_data: Vec::new(),
@@ -1396,6 +1398,7 @@ mod tests {
             return;
         };
         let cs = super::HostShader {
+            ray_queries: Default::default(),
             stage: super::HwStage::Cs,
             dxil,
             user_data: l.user_data,
@@ -1531,6 +1534,7 @@ mod tests {
                 return;
             };
             let cs = super::HostShader {
+                ray_queries: Default::default(),
                 stage: super::HwStage::Cs,
                 dxil,
                 user_data: l.user_data,
@@ -1678,6 +1682,7 @@ mod tests {
         #[cfg(windows)]
         if let Ok(host) = super::host::Host::new(false) {
             let cs = super::HostShader {
+                ray_queries: Default::default(),
                 stage: super::HwStage::Cs,
                 dxil,
                 user_data: l.user_data,
@@ -2223,6 +2228,7 @@ mod barycentric_tests {
         }
         s.m.terminate(s.entry, Term::Ret);
         let vs = HostShader {
+            ray_queries: Default::default(),
             stage: HwStage::Vs,
             dxil: s.finish(),
             user_data: Vec::new(),
@@ -2572,6 +2578,7 @@ mod barycentric_tests {
             }
             s.m.terminate(s.entry, Term::Ret);
             let vs = HostShader {
+                ray_queries: Default::default(),
                 stage: HwStage::Vs,
                 dxil: s.finish(),
                 user_data: Vec::new(),

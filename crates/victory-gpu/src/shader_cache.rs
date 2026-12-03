@@ -375,6 +375,11 @@ fn build() -> [u8; 32] {
         // executable had cached with the switch unset.
         for name in [
             "VICTORY_WAVE_WIDE",
+            // Hardware ray tracing: traversal loops lifted to `RayQuery`, the
+            // loops left unlifted always miss (`victory_shader::emit::hw_rt`).
+            "VICTORY_HW_RT",
+            // With it: no loop lifted (diagnostic).
+            "VICTORY_HW_RT_LIFT",
             "VICTORY_WAVE_DEEP_SKIPS",
             "VICTORY_WAVE_OWN_BITS",
             "VICTORY_WAVE_LOCAL",
@@ -931,6 +936,22 @@ fn encode(s: &HostShader, source: &str) -> Vec<u8> {
             word(&mut out, value);
         }
     }
+    // With `VICTORY_HW_RT=1`: the ray queries' record after the rest, none
+    // for a program without any (so every other entry is as before).
+    let q = &s.ray_queries;
+    if *q != victory_shader::emit::RayQueries::default() {
+        word(&mut out, q.tlas_srvs.len() as u32);
+        for &(tlas, table, dword) in &q.tlas_srvs {
+            word(&mut out, u32::from(tlas));
+            word(&mut out, u32::from(table));
+            word(&mut out, dword);
+        }
+        word(&mut out, u32::from(q.found[0]) | u32::from(q.found[1]) << 16);
+        word(&mut out, u32::from(q.lifted[0]) | u32::from(q.lifted[1]) << 16);
+        let why = q.why.as_deref().unwrap_or("");
+        word(&mut out, why.len() as u32);
+        out.extend(why.as_bytes());
+    }
     out
 }
 
@@ -1001,6 +1022,27 @@ fn decode(bytes: &[u8]) -> Option<(HostShader, Vec<u8>)> {
             shift: u8::try_from(r.word()?).ok().filter(|&s| s < 32)?,
         });
     }
+    let mut ray_queries = victory_shader::emit::RayQueries::default();
+    if !r.0.is_empty() {
+        let n = r.word()? as usize;
+        for _ in 0..n.min(256) {
+            ray_queries.tlas_srvs.push((
+                u8::try_from(r.word()?).ok()?,
+                u8::try_from(r.word()?).ok()?,
+                r.word()?,
+            ));
+        }
+        if n > 256 {
+            return None;
+        }
+        let (found, lifted) = (r.word()?, r.word()?);
+        ray_queries.found = [found as u16, (found >> 16) as u16];
+        ray_queries.lifted = [lifted as u16, (lifted >> 16) as u16];
+        let why = r.list()?;
+        if !why.is_empty() {
+            ray_queries.why = Some(String::from_utf8(why).ok()?);
+        }
+    }
     r.0.is_empty().then_some((
         HostShader {
         stage,
@@ -1012,6 +1054,7 @@ fn decode(bytes: &[u8]) -> Option<(HostShader, Vec<u8>)> {
         root_srvs,
         root_uavs,
         root_indexed_views,
+        ray_queries,
         },
         made_by,
     ))
@@ -1048,7 +1091,26 @@ mod tests {
                 byte_offset: 32,
                 shift: 5,
             }],
+            ray_queries: Default::default(),
         }
+    }
+
+    #[test]
+    fn a_program_with_ray_queries_comes_back_with_them_and_one_without_as_before() {
+        let plain = shader();
+        let mut lifted = shader();
+        lifted.ray_queries = victory_shader::emit::RayQueries {
+            tlas_srvs: vec![(victory_shader::emit::SLOT_TLAS_BASE, 1, 16)],
+            found: [3, 1],
+            lifted: [2, 0],
+            why: Some("bvh32: orphan inner/unpaired bvh32".to_owned()),
+        };
+        let bytes = encode(&lifted, "made by");
+        assert_eq!(decode(&bytes).expect("decoded").0.ray_queries, lifted.ray_queries);
+        // A program without any is encoded as before: no record at its end.
+        assert_eq!(encode(&plain, "made by").len() + 16 + 12 + 34, bytes.len());
+        assert_eq!(decode(&encode(&plain, "made by")).expect("decoded").0.ray_queries, Default::default());
+        assert!(decode(&bytes[..bytes.len() - 1]).is_none(), "a cut record is no entry");
     }
 
     #[test]

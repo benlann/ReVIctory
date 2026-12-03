@@ -32,6 +32,8 @@ pub mod rpcrt4;
 pub mod speech;
 pub mod storage;
 pub mod xasync;
+#[cfg(windows)]
+pub mod xboxbvh;
 pub mod xg;
 pub mod xgame;
 pub mod xgameruntime;
@@ -77,6 +79,13 @@ pub(crate) fn all() -> Vec<HleModule> {
     #[cfg(windows)]
     if fidelityfx::serving() {
         all.push(fidelityfx::module());
+    }
+    // Hardware ray tracing (`VICTORY_HW_RT=1`): the title's
+    // `XboxBvhBuilder.dll` is ours. Without the switch the module is not
+    // listed, and the title's DLL is loaded and bound as before.
+    #[cfg(windows)]
+    if victory_gpu::hwrt::requested() {
+        all.push(xboxbvh::module());
     }
     all
 }

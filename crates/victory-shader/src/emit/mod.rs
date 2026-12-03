@@ -119,6 +119,8 @@ mod threading;
 #[cfg(windows)]
 pub mod validator;
 #[cfg(all(test, windows))]
+mod rayquery_tests;
+#[cfg(all(test, windows))]
 mod size_tests;
 #[cfg(all(test, windows))]
 mod typed_half_tests;
@@ -154,7 +156,7 @@ pub use lower::{
 pub use rect::rect_list_gs;
 pub use shader::{
     MEMORY_FAULTS, MEMORY_PAGES, MEMORY_READ_ONLY, ROOT_CBV_SPACE, SAMPLER_SPACE, SLOT_FAULTS, SLOT_MEMORY, SLOT_STRIDES,
-    SLOT_STRIDES_BYTES, SLOT_STRIDES_COUNT, VIEW_ADDRESSES, VIEW_SIZES, USER_DATA_SPACE, VIEW_INTEGER, VIEW_SIGNED, VIEW_STRIDE_BITS, USER_DISPATCH_THREADS_X, USER_MEMORY_BASE, USER_MESH_SPLIT, USER_ROOT_ADDRESS, USER_VIEW_ADDRESS, USER_VIEW_BIAS,
+    SLOT_STRIDES_BYTES, SLOT_STRIDES_COUNT, SLOT_TLAS_BASE, SLOT_TLAS_MAX, VIEW_ADDRESSES, VIEW_SIZES, USER_DATA_SPACE, VIEW_INTEGER, VIEW_SIGNED, VIEW_STRIDE_BITS, USER_DISPATCH_THREADS_X, USER_MEMORY_BASE, USER_MESH_SPLIT, USER_ROOT_ADDRESS, USER_VIEW_ADDRESS, USER_VIEW_BIAS,
     constants_raw, raw_views, set_raw_views, set_view_heap_limit, size_from_table, view_heap_limit,
 };
 
@@ -214,6 +216,104 @@ pub fn group_sync() -> u8 {
         Some("1") => 1,
         _ => 2,
     })
+}
+
+#[cfg(test)]
+thread_local! {
+    /// A test's choice for [`hw_rt`], for its thread only.
+    pub(crate) static TEST_HW_RT: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// `VICTORY_HW_RT=1` (off by default; being measured): hardware ray tracing.
+/// The console's traversal loops of the title's ray-tracing compute programs
+/// (`image_bvh64_intersect_ray`, `image_bvh_intersect_ray` pairs) are lifted
+/// to DXR 1.1 `RayQuery` where every value they leave behind is accounted for
+/// (`rayquery.rs`); a loop that is not keeps the software traversal
+/// (`intersect.rs`), which then always misses: the
+/// hardware path's structures are the host's, and the console-format ones a
+/// software walk would read are not kept up. The host binds the top-level
+/// structures of the lifted queries at [`SLOT_TLAS_BASE`]..=[`SLOT_TLAS_MAX`]
+/// ([`HostShader::ray_queries`]). Part of the translation: the shader cache
+/// keys on it. With the switch off nothing of this runs and the translation
+/// is what it was. (After VIctory-NVIDIA PR #3706.)
+pub fn hw_rt() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_HW_RT.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_HW_RT").is_some_and(|v| v == "1"))
+}
+
+#[cfg(test)]
+thread_local! {
+    /// A test's choice for [`hw_rt_lift`], for its thread only.
+    pub(crate) static TEST_HW_RT_LIFT: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// `VICTORY_HW_RT_LIFT=0` (diagnostic; unset or any other value: the loops
+/// are lifted): with [`hw_rt`], no traversal loop is lifted to `RayQuery`,
+/// so every ray takes the software walk's forced miss, while the host keeps
+/// everything else of the hardware path. It tells a device removal in the
+/// structure building from one in the lifted traversal. The loops are still
+/// found and counted (`lifted 0 of N`, reason `VICTORY_HW_RT_LIFT=0`). Part
+/// of the translation: the shader cache keys on it.
+pub fn hw_rt_lift() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_HW_RT_LIFT.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| !std::env::var_os("VICTORY_HW_RT_LIFT").is_some_and(|v| v == "0"))
+}
+
+#[cfg(test)]
+thread_local! {
+    /// A test's forced node-test miss ([`rt_miss`]), for its thread only.
+    pub(crate) static TEST_RT_MISS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Whether the ray-tracing node test answers "nothing hit" for every node
+/// without [`hw_rt`]: never in a run (this tree has no switch for it), only
+/// in a test that asks for that form (`TEST_RT_MISS`), the reference the
+/// ray-query tests compare a loop left unlifted with.
+pub(crate) fn rt_miss() -> bool {
+    #[cfg(test)]
+    if TEST_RT_MISS.get() {
+        return true;
+    }
+    false
+}
+
+/// What became of a compute program's ray queries with [`hw_rt`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RayQueries {
+    /// Root `RaytracingAccelerationStructure` SRVs of the lifted queries:
+    /// `(tlas_root_slot, table_root_slot, table_dword)`, `tlas_root_slot` in
+    /// `SLOT_TLAS_BASE..=SLOT_TLAS_MAX` (also in `root_srvs`). The host binds
+    /// there the host structure of the console structure whose address is in
+    /// the buffer descriptor at dword `table_dword` of the table of root
+    /// parameter `table_root_slot`.
+    pub tlas_srvs: Vec<(u8, u8, u32)>,
+    /// Traversal loops found: per-lane (`image_bvh64_intersect_ray`), and
+    /// wave-shared pairs (`image_bvh_intersect_ray`).
+    pub found: [u16; 2],
+    /// Of those, lifted to `RayQuery` (the others keep the software walk).
+    pub lifted: [u16; 2],
+    /// Why the first loop not lifted was not (short).
+    pub why: Option<String>,
+}
+
+impl RayQueries {
+    /// Traversal loops found.
+    pub fn found(&self) -> u32 {
+        u32::from(self.found[0]) + u32::from(self.found[1])
+    }
+
+    /// Of those, lifted.
+    pub fn lifted(&self) -> u32 {
+        u32::from(self.lifted[0]) + u32::from(self.lifted[1])
+    }
 }
 
 /// Whether buffer atomics of the ray-tracing structure builder stand between
@@ -490,6 +590,9 @@ pub struct HostShader {
     pub root_uavs: Vec<u8>,
     /// Heap descriptors that can be selected from root state at bind time.
     pub root_indexed_views: Vec<crate::resource::RootIndexedView>,
+    /// With [`hw_rt`]: its ray queries (empty otherwise, and for programs
+    /// without any).
+    pub ray_queries: RayQueries,
 }
 
 impl HostShader {
@@ -1222,6 +1325,7 @@ fn emit_program(
         root_srvs: l.root_srvs,
         root_uavs: l.root_uavs,
         root_indexed_views: res.root_indexed_views.clone(),
+        ray_queries: RayQueries { tlas_srvs: l.tlas_srvs, ..l.ray_queries },
     };
     Ok((shader, wave_size))
 }

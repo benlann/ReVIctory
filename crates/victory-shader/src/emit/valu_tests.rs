@@ -186,6 +186,7 @@ pub(super) fn build_cs_with(body: &[u32], threads: u32, lds_bytes: u32, more: &[
     .expect("lower");
 
     let shader = HostShader {
+        ray_queries: Default::default(),
         stage: HwStage::Cs,
         dxil: lowered.dxil,
         user_data: lowered.user_data,
@@ -2076,6 +2077,7 @@ fn whole_wave_f64_sum_and_cvt_f32_f64() {
     .expect("lower");
 
     let shader = HostShader {
+        ray_queries: Default::default(),
         stage: HwStage::Cs,
         dxil: lowered.dxil,
         user_data: lowered.user_data,

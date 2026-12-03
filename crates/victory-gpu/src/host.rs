@@ -2823,6 +2823,10 @@ struct Deferred {
     /// indirect arguments; 0 if none. It stays readable until the next
     /// clamp into it ([`HostList::indirect_state`]).
     indirect_readable: usize,
+    /// What of ours the list's commands use and that may be used again only
+    /// once the list has run its last time: let go when it is reset
+    /// ([`HostList::hold`]; the scratch memory of `crate::hwrt`'s builds).
+    held: Vec<Box<dyn Send>>,
 }
 
 impl Deferred {
@@ -2922,6 +2926,7 @@ impl Deferred {
         self.budget_zeroed = false;
         self.copied_into.clear();
         self.indirect_readable = 0;
+        self.held.clear();
     }
 }
 
@@ -9097,6 +9102,31 @@ impl HostList {
         if let Ok(object) = object.cast::<windows::core::IUnknown>() {
             self.deferred().kept.push(object);
         }
+    }
+
+    /// Keeps `object` until the list is reset, after its last execution:
+    /// what it gives back when dropped is used again only then (the scratch
+    /// memory of `crate::hwrt`'s structure builds).
+    pub(crate) fn hold(&self, object: Box<dyn Send>) {
+        self.deferred().held.push(object);
+    }
+
+    /// A mapped upload buffer of `size` bytes, alive until the list is reset,
+    /// whose contents `fill` writes (given the buffer's CPU address) when the
+    /// list is submitted, in order with its copies; `read` is the title
+    /// memory `fill` reads, `(from, to)` (none: `(0, 0)`). For tables made
+    /// at their place in a title list (`crate::hwrt`).
+    pub(crate) fn plane_upload(
+        &self,
+        size: u64,
+        read: (usize, usize),
+        fill: impl Fn(usize) + Send + 'static,
+    ) -> Option<ID3D12Resource> {
+        let host = host()?;
+        let (buffer, data) = self.upload(host, size)?;
+        let at = data as usize;
+        self.defer_host_read(read.0, read.1.saturating_sub(read.0), move || fill(at));
+        Some(buffer)
     }
 
     /// Whether this is the first time since the reset that the list asks

@@ -303,6 +303,7 @@ fn translate(container: &[u8], mask: Option<victory_shader::emit::PixelMask>) ->
         Some(mask) => crate::shader_cache::host_shader_masked(container, mask)?,
         None => crate::shader_cache::host_shader(container)?,
     };
+    crate::hwrt::note_program(container, &host.ray_queries);
 
     let stores = programs.is_empty() || programs.iter().any(stores);
     let threads = programs.iter().find_map(|p| match &p.io {
@@ -420,6 +421,15 @@ pub(crate) fn builder_rests(why: &'static str) {
     if SAID.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 20 {
         tracing::warn!(why, "the ray-tracing structure builder rests for this frame and the next: its stages run all or none");
     }
+}
+
+/// Whether the title's rays find what is there this frame: its structure
+/// builder runs, or hardware ray tracing (`VICTORY_HW_RT=1`, [`crate::hwrt`])
+/// builds the structures. The stand-in for traced light (`crate::ambient`)
+/// stands aside then. Without `VICTORY_HW_RT` this is [`builder_runs`].
+#[cfg(windows)]
+pub(crate) fn rays_found() -> bool {
+    builder_runs() || crate::hwrt::active()
 }
 
 /// At a dispatch of a builder pipeline: whether the builder runs (see

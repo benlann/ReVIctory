@@ -204,6 +204,11 @@ pub(crate) enum OwnedGeometry {
     Triangles {
         flags: u32,
         transform3x4: u64,
+        /// The transform as title memory held it when the title asked for
+        /// the build. Title memory there is reused once the title has
+        /// recorded its list: a rehydrate read at execution found other
+        /// data in it (scales of 1e25, triangles across the whole scene).
+        transform: Option<[u8; 48]>,
         index_format: u32,
         vertex_format: u32,
         index_count: u32,
@@ -261,6 +266,7 @@ unsafe fn read_geometries(inputs: &XboxBuildInputs) -> Vec<OwnedGeometry> {
                 out.push(OwnedGeometry::Triangles {
                     flags: 0,
                     transform3x4: 0,
+                    transform: None,
                     index_format: 0,
                     vertex_format: 0,
                     index_count: 0,
@@ -289,6 +295,7 @@ unsafe fn read_geometries(inputs: &XboxBuildInputs) -> Vec<OwnedGeometry> {
             out.push(OwnedGeometry::Triangles {
                 flags: g.flags & 0x3,
                 transform3x4,
+                transform: transform_at(transform3x4),
                 index_format,
                 vertex_format,
                 index_count,
@@ -312,6 +319,13 @@ unsafe fn read_geometries(inputs: &XboxBuildInputs) -> Vec<OwnedGeometry> {
         }
     }
     out
+}
+
+/// The 48 bytes of the transform at `addr` (0: none) as title memory holds
+/// them now.
+fn transform_at(addr: u64) -> Option<[u8; 48]> {
+    let mut bytes = [0u8; 48];
+    (addr != 0 && crate::host::read_into(addr as *const u8, &mut bytes)).then_some(bytes)
 }
 
 /// Masks console build flags to PC-valid `D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAGS`.
@@ -3290,6 +3304,7 @@ impl HwRtManager {
         let OwnedGeometry::Triangles {
             flags: gflags,
             transform3x4,
+            transform,
             index_format,
             vertex_format,
             index_count,
@@ -3535,7 +3550,13 @@ impl HwRtManager {
             (vfmt, host_vb, vstride) = (DXGI_FORMAT_R32G32B32_FLOAT, dst, 12);
         }
 
-        let host_tx = if transform3x4 != 0 {
+        let host_tx = if let Some(bytes) = transform.filter(|_| transform3x4 != 0) {
+            // As the title gave it when it asked (`OwnedGeometry::Triangles`).
+            let tx_off = align_stage(stage);
+            stage.extend_from_slice(&bytes);
+            staged |= 4;
+            tx_off
+        } else if transform3x4 != 0 {
             if let Some(sh) = crate::shadow::find(transform3x4, 48) {
                 sh.refresh(list, transform3x4, 48);
                 list.keep(&sh.buffer);

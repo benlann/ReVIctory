@@ -1594,7 +1594,7 @@ fn root_view(list: &HostList, address: u64, srv: bool) -> Option<(u64, u64)> {
             .and_then(|v| v.parse::<u64>().ok())
             .map_or(u64::MAX, |mb| mb << 20)
     });
-    let found = crate::shadow::find_with(address, 1, |shadow| {
+    let found = crate::shadow::find_root_with(address, |shadow| {
         let len = shadow
             .left(address)
             .min(if srv { limit } else { 1 << 16 });
@@ -3056,7 +3056,7 @@ impl State {
         let (index, shadow) = match self.root_srv_slots.get(&key) {
             Some((index, shadow)) => (*index, address.zip(shadow.clone())),
             None => {
-                let shadow = address.and_then(|a| crate::shadow::find(a, 1).map(|s| (a, s)));
+                let shadow = address.and_then(|a| crate::shadow::find_root(a).map(|s| (a, s)));
                 let Some(index) = Self::take_dynamic(host, 1) else {
                     return false;
                 };

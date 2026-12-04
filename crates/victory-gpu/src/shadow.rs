@@ -7502,6 +7502,73 @@ pub(crate) fn spans() -> Vec<(u64, u64, bool)> {
     spans
 }
 
+/// As [`find`] with no length, for a root view a shader only reads (a root
+/// constant buffer or shader resource view). Outside buffer objects an
+/// address with less than [`root_reach`] left in its 4 MiB cell gets a
+/// window over the cell's line, so a read past the line reads the title's
+/// next bytes, as on the console, where memory is one; else it read zeros
+/// there. From MTrv0/VIctory-AMD-UM e923457, by way of Zelbrad/VIda 471c423
+/// ("vehicles' missing panels": the title binds a mesh's vertex block as a
+/// view without a length; doors and hoods gone, bodies black in full sun).
+/// Root unordered views keep [`find`]: what shaders write goes back from
+/// the copy they wrote.
+pub(crate) fn find_root(address: u64) -> Option<Arc<Shadow>> {
+    let reach = root_reach();
+    let line = (address | (WINDOW - 1)).saturating_add(1);
+    if reach == 0 || address.saturating_add(reach) <= line {
+        return find(address, 1);
+    }
+    // In a buffer object: its own copy, as before.
+    let in_buffer = buffers_read().range(..=(address, usize::MAX)).rev().take(64).any(|(_, e)| e.end > address);
+    if in_buffer {
+        return find(address, 1);
+    }
+    loose(address, address.checked_add(1)?, true, false, reach)
+}
+
+/// [`find_root`], lending the copy as [`find_with`] does where no window
+/// over a 4 MiB line is needed.
+pub(crate) fn find_root_with<T>(address: u64, f: impl FnOnce(&Arc<Shadow>) -> T) -> Option<T> {
+    let reach = root_reach();
+    let line = (address | (WINDOW - 1)).saturating_add(1);
+    if reach == 0 || address.saturating_add(reach) <= line {
+        return find_with(address, 1, f);
+    }
+    find_root(address).map(|shadow| f(&shadow))
+}
+
+/// `VICTORY_ROOT_REACH_KB=<n>` (1024 unset, what MTrv0's play.ps1 and
+/// VIda's launcher run with; MTrv0's code has 256; to whole 64 KiB, at most
+/// 4 MiB; 0: a root view outside buffer objects reads to its 4 MiB cell's
+/// end and zeros past it, as before). MTrv0's run `reach`: the vehicles'
+/// paint and panels right; their paint programs bind root views 560 bytes
+/// to 51 KB before the line.
+fn root_reach() -> u64 {
+    static REACH: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *REACH.get_or_init(|| {
+        let number = |name: &str| std::env::var(name).ok().and_then(|v| v.trim().parse::<u64>().ok());
+        let kb = number("VICTORY_ROOT_REACH_KB").unwrap_or(1024);
+        let reach = if kb == 0 { 0 } else { (kb.min(4096) << 10).next_multiple_of(64 << 10) };
+        tracing::info!(reach_kb = reach >> 10, "root views near a 4 MiB line get a window over it (VICTORY_ROOT_REACH_KB)");
+        reach
+    })
+}
+
+/// The window an ask without a length at `address` is named by: its 4 MiB
+/// cell, or with `reach` ([`find_root`]) for an address nearer the cell's
+/// line than that, a bridge over the line: the last `reach` bytes of the
+/// cell and the first of the next (MTrv0: not the two cells whole, 8 MiB a
+/// window cost them 1.5-2 GB of windows).
+fn ask_window(address: u64, end: u64, reach: u64) -> (u64, u64) {
+    let (cell, len) = window_of(address, end, WINDOW);
+    let line = cell + WINDOW;
+    if reach == 0 || len != WINDOW || address.saturating_add(reach) <= line {
+        return (cell, len);
+    }
+    let reach = reach.min(WINDOW);
+    (line - reach, 2 * reach)
+}
+
 /// The copy of the innermost title buffer holding `[address, address +
 /// len)`, made on first use. A `len` of 0 or 1 is an ask without a length
 /// (a root view: the caller reads on to the copy's end).
@@ -7686,7 +7753,7 @@ fn lookup_slow(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
                 if held {
                     return loose_held(address, end, len, any, at, free_window);
                 }
-                return loose(address, end, len <= 1, any);
+                return loose(address, end, len <= 1, any, 0);
             }
         }
     };
@@ -7764,7 +7831,7 @@ fn lookup_slow(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
         let Some(entry) = map.get_mut(&key) else {
             drop(map);
             drop(made);
-            return loose(address, end, len <= 1, any);
+            return loose(address, end, len <= 1, any, 0);
         };
         if let Some(existing) = &entry.shadow {
             (existing.clone(), false)
@@ -8210,7 +8277,7 @@ fn loose_held(
 ) -> Option<Arc<Shadow>> {
     let unsized_ask = len <= 1;
     let gone = LOOSE_GONE.load(Ordering::SeqCst);
-    let shadow = loose(address, end, unsized_ask, any)?;
+    let shadow = loose(address, end, unsized_ask, any, 0)?;
     let named = !(unsized_ask && tails()) && !(any && fine() && !unsized_ask);
     if named {
         HELD.with(|h| {
@@ -8227,9 +8294,11 @@ fn loose_held(
     Some(shadow)
 }
 
-fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Shadow>> {
+/// `reach` ([`find_root`]): for an ask without a length, the bytes its
+/// window must hold from the address on (0: to its 4 MiB cell's end).
+fn loose(address: u64, end: u64, unsized_ask: bool, any: bool, reach: u64) -> Option<Arc<Shadow>> {
     let (cell, _) = window_of(address, end, WINDOW);
-    let named = window_of(address, end, if unsized_ask { WINDOW } else { window() });
+    let named = if unsized_ask { ask_window(address, end, reach) } else { window_of(address, end, window()) };
     // Under the lock, with the handing out: see `let_go_idle`.
     let note = |shadow: &Shadow| noted(shadow, address, end, unsized_ask);
     let choose = |map: &BTreeMap<(u64, u64), Arc<Shadow>>| {
@@ -8629,8 +8698,8 @@ pub(crate) fn exact_line(frames: f64) {
 #[cfg(test)]
 mod window_tests {
     use super::{
-        WINDOW, cover, default_card_limits_mb, grid, holder, longest_tail, resolve_card_limits,
-        tail_of, trimmed, window_of, window_victims,
+        WINDOW, ask_window, cover, default_card_limits_mb, grid, holder, longest_tail,
+        resolve_card_limits, tail_of, trimmed, window_of, window_victims,
     };
 
     #[test]
@@ -8822,6 +8891,22 @@ mod window_tests {
             assert!(start <= address && start + len >= end);
             assert!(start % g == 0 && len % g == 0);
         }
+    }
+
+    /// A root view that starts near its cell's 4 MiB line is named by a
+    /// bridge over the line; any other by its cell, as before.
+    #[test]
+    fn a_root_view_near_a_cell_line_gets_a_window_over_it() {
+        let (cell, reach) = (0xd_1200_0000u64, 1u64 << 20);
+        let line = cell + WINDOW;
+        let far = cell + 0x9000;
+        assert_eq!(ask_window(far, far + 1, reach), (cell, WINDOW));
+        let near = line - 560;
+        assert_eq!(ask_window(near, near + 1, reach), (line - reach, 2 * reach));
+        assert_eq!(ask_window(near, near + 1, 0), (cell, WINDOW));
+        // Exactly `reach` before the line: still the cell.
+        assert_eq!(ask_window(line - reach, line - reach + 1, reach), (cell, WINDOW));
+        assert_eq!(ask_window(near, near + 1, 2 * WINDOW), (cell, 2 * WINDOW));
     }
 }
 

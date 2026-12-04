@@ -10,6 +10,8 @@ mod launcher;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod replay;
 mod rpf_scan;
+#[cfg(windows)]
+mod prompts;
 mod run;
 mod shader;
 mod translate;

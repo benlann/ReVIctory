@@ -11,11 +11,13 @@ publish.workspace = true
 victory-core.workspace = true
 victory-pe.workspace = true
 victory-loader.workspace = true
+victory-formats.workspace = true
 victory-recomp.workspace = true
 victory-hle.workspace = true
 victory-replay = { workspace = true, optional = true }
 victory-shader = { workspace = true, features = ["host"] }
 victory-game.workspace = true
+thiserror.workspace = true
 anyhow.workspace = true
 blake3.workspace = true
 memchr.workspace = true

@@ -237,8 +237,10 @@ pub extern "system" fn OutputDebugStringW(text: *const u16) {
 }
 
 /// The CRT's `exit`, through which the title's entry point returns: logs
-/// the code and the caller, then exits on the host.
+/// the code and the caller, then exits on the host. A run the menu asked to
+/// restart leaves [`victory_core::restart::AGAIN`] so the launcher knows.
 pub extern "C" fn exit(code: i32) -> ! {
+    let code = victory_core::restart::exit_code(code);
     tracing::warn!(code, from = %host::callers(), "title exits");
     host::exit(code)
 }

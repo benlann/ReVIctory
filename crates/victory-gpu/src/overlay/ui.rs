@@ -314,6 +314,10 @@ pub(crate) enum Action {
     SavePipelines,
     /// A frame recorded (`VICTORY_RECORD`'s trigger file).
     Record,
+    /// Close the title's window, letting its own shutdown run.
+    Quit,
+    /// The same, then a new run (the exit code tells the launcher).
+    Restart,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
@@ -2927,6 +2931,14 @@ pub(crate) fn menu(ctx: &egui::Context, stats: &Stats, state: &mut MenuState, am
             body_ui.horizontal(|ui| {
                 let cap_badge = short_fps_cap_badge(crate::live::FRAME_INTERVAL_SET.get(), crate::live::FRAME_INTERVAL_MS.get());
                 ui.label(RichText::new(format!("{cap_badge} · F1/ESC close · Q/E tabs")).size(10.0).monospace().color(DIM));
+                ui.add_space(8.0);
+                // Leave the game through its own shutdown, as its own menu does.
+                if chip_button(ui, "Quit game", false, true).clicked() {
+                    actions.push(Action::Quit);
+                }
+                if chip_button(ui, "Restart game", false, true).clicked() {
+                    actions.push(Action::Restart);
+                }
 
                 if state.tab == Tab::Graphics {
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {

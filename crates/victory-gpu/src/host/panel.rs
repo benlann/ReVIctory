@@ -24,6 +24,29 @@ use crate::overlay::{self as overlay, input};
 /// How often the numbers are taken.
 const EVERY: Duration = Duration::from_millis(250);
 
+/// Asks the title's window to close with `WM_CLOSE`, as its own menu does, so
+/// the title's shutdown (and its save) runs. The launcher starts the game
+/// again when the run leaves [`victory_core::restart::AGAIN`].
+fn close_title_window() {
+    use windows_sys::Win32::Foundation::HWND;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        EnumWindows, GetWindowThreadProcessId, IsWindowVisible, PostMessageW, WM_CLOSE,
+    };
+    unsafe extern "system" fn visit(window: HWND, _: isize) -> i32 {
+        let mut owner = 0u32;
+        // SAFETY: plain queries of a window the enumeration gave us.
+        unsafe { GetWindowThreadProcessId(window, &mut owner) };
+        if owner == std::process::id() && unsafe { IsWindowVisible(window) } != 0 {
+            // SAFETY: a visible window of this process; only a message is posted.
+            unsafe { PostMessageW(window, WM_CLOSE, 0, 0) };
+            return 0;
+        }
+        1
+    }
+    // SAFETY: `visit` reads and posts only to windows of this process.
+    unsafe { EnumWindows(Some(visit), 0) };
+}
+
 /// Private committed bytes of the current process.
 fn process_private_bytes() -> u64 {
     use windows_sys::Win32::System::ProcessStatus::{K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
@@ -846,6 +869,11 @@ impl Panel {
     /// Does what the menu asked for.
     fn act(&self, host: &Host, action: Action) {
         match action {
+            Action::Quit => close_title_window(),
+            Action::Restart => {
+                victory_core::restart::request();
+                close_title_window();
+            }
             Action::DumpCounters => {
                 let s = &self.stats;
                 let t = s.translators.unwrap_or_default();

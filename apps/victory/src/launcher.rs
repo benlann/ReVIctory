@@ -778,6 +778,11 @@ fn start(window: HWND, jobs: Vec<Job>, c: Choices) {
     });
 }
 
+/// Whether a finished run asked to start again (ictory_core::restart::AGAIN).
+fn starts_again(code: u32) -> bool {
+    code == victory_core::restart::AGAIN as u32
+}
+
 fn one(job: Job, step: usize, steps: usize, c: &Choices, window: HWND) -> Result<u32> {
     let game = Path::new(&c.exe);
     let dir = game.parent().filter(|p| p.is_dir()).context("The game's executable was not found.")?;
@@ -788,12 +793,18 @@ fn one(job: Job, step: usize, steps: usize, c: &Choices, window: HWND) -> Result
     let env = job_env(job, c, dir, &home, &here, stamp)?;
     let log_path = home.join("logs").join("launcher-output.txt");
     if job == Job::Play {
-        let mut cmd = play_command(c, game, &env, &here)?;
-        let out = std::fs::File::create(&log_path)?;
-        cmd.stdin(Stdio::null()).stdout(out.try_clone()?).stderr(out).creation_flags(CREATE_NO_WINDOW);
-        let mut child = cmd.spawn().with_context(|| format!("{} could not be started", job.name()))?;
         window::hide(window);
-        Ok(child.wait()?.code().unwrap_or(-1) as u32)
+        loop {
+            let mut cmd = play_command(c, game, &env, &here)?;
+            let out = std::fs::File::create(&log_path)?;
+            cmd.stdin(Stdio::null()).stdout(out.try_clone()?).stderr(out).creation_flags(CREATE_NO_WINDOW);
+            let mut child = cmd.spawn().with_context(|| format!("{} could not be started", job.name()))?;
+            let code = child.wait()?.code().unwrap_or(-1) as u32;
+            // The in-game menu's "Restart game" leaves this code: start again.
+            if !starts_again(code) {
+                return Ok(code);
+            }
+        }
     } else {
         let exe = std::env::current_exe()?;
         run_with_progress(job, step, steps, &exe, &env, &here, &log_path, step > 1, window)
@@ -878,6 +889,13 @@ pub(crate) fn run() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_the_restart_code_starts_the_game_again() {
+        assert!(starts_again(victory_core::restart::AGAIN as u32));
+        assert!(!starts_again(0));
+        assert!(!starts_again(u32::MAX));
+    }
 
     #[test]
     fn quotes_windows_arguments_and_builds_env_block() {

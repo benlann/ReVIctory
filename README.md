@@ -342,6 +342,12 @@ Both **AMD FidelityFX SDK 2.4.0** (FSR 4 / FSR 3.1) and **NVIDIA Streamline SDK 
 - **`-RayTracing`** enables the title's own ray-traced lighting, reflections, and global
   illumination by rebuilding and traversing console acceleration structures in D3D12
   (currently ~15 fps on RX 9070 XT; ongoing optimization).
+- **Hardware ray tracing (`-RayTracing -More @{ VICTORY_HW_RT = '1' }`, off by default):**
+  the title's BVH traversal loops are lifted into DXR 1.1 ray queries and its acceleration
+  structures are rebuilt as D3D12 ones, so the card's ray tracing units walk them instead
+  of the software walk. Needs a DXR 1.1 GPU; a loop the lifter does not recognise keeps
+  the software walk. Ported from MJ26gaming/victory-rdna4-linux-rt-MJ26 (itself from
+  VIctory-NVIDIA), with fixes from VIctory-SandBar.
 - **No-RT stand-in (default, `VICTORY_AMBIENT` / `VICTORY_REFLECT_STANDIN`):** Overhauled
   with stencil-based interior masking (`place_ext` / `gather_ext` / `bound_alpha_ext`),
   GBuffer normal-aware shading, fixed `ProbeRayMiss` lookup, and night light pop-in fixes

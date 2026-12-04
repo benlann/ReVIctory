@@ -3847,6 +3847,17 @@ impl State {
                         HEAP_TEXTURES_PARTLY[2].fetch_add(1, Ordering::Relaxed);
                     }
                     partly = Some(mapped);
+                    if crate::resource::partly_clamp()
+                        && let Some(texture) = crate::resource::placed_known(address, resource)
+                    {
+                        // Show the first level whose memory is all there: the
+                        // rest reads as black until it arrives.
+                        let whole = crate::resource::first_whole_level(resource, first, mapped);
+                        crate::resource::show_whole_from(texture, whole);
+                    }
+                } else if let Some(texture) = crate::resource::placed_known(address, resource) {
+                    // Whole again: its views say which levels it shows.
+                    crate::resource::show_whole_from(texture, 0);
                 }
             }
             // A texture object the host renders to or writes holds the

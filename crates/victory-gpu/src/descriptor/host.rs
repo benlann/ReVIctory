@@ -1,4 +1,4 @@
-﻿//! Host descriptor heaps behind the title's shader-visible heaps (decision
+//! Host descriptor heaps behind the title's shader-visible heaps (decision
 //! 0007, step 3). Translated shaders index the heaps directly at the
 //! title's descriptor positions, so each host heap keeps the title heap's
 //! order: slot `i` is made from what the title wrote at slot `i`, when it
@@ -8347,8 +8347,12 @@ fn make_twinned(
                 // and has memory, if the title's view starts before it (a
                 // level without memory reads zeros: a black texture). The
                 // title's own view mostly starts there already.
-                if let Some(first) = crate::resource::first_shown(resource)
-                    && first > 0
+                if let Some(first) = crate::resource::first_shown(resource).or_else(|| {
+                    // A placed texture that arrived in part is shown from its
+                    // first whole level (`VICTORY_PARTLY_CLAMP`).
+                    let partly = crate::resource::partly_shown(resource);
+                    (partly > 0).then_some(partly)
+                }) && first > 0
                 {
                     // SAFETY: a live resource.
                     let own = unsafe { texture.GetDesc() };

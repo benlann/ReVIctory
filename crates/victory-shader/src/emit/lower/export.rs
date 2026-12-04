@@ -234,7 +234,7 @@ impl<'a> Lower<'a> {
                         Some(&f) => f,
                         None => self.as_float(x),
                     };
-                    (".f32", f)
+                    (".f32", self.scrub_nan(f))
                 }
                 _ => (".i32", x),
             };

@@ -608,10 +608,14 @@ impl<'a> Lower<'a> {
                         x = self.s.m.bin(self.cur, Bin::LShr, x, k16);
                     }
                     let f32t = self.s.t.f32;
-                    self.s
-                        .op(self.cur, "legacyF16ToF32", Attr::ReadNone, f32t, 131, &[x])
+                    let f = self
+                        .s
+                        .op(self.cur, "legacyF16ToF32", Attr::ReadNone, f32t, 131, &[x]);
+                    self.scrub_nan_stored(f)
                 } else {
-                    self.float_of(v)?
+                    let known = self.floats.contains_key(&v);
+                    let f = self.float_of(v)?;
+                    if known { self.scrub_nan_stored(f) } else { self.scrub_nan_bits(f) }
                 });
             }
             let h = self.handle(site, src, false, props)?;

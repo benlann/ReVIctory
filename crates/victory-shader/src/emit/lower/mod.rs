@@ -38,6 +38,7 @@ mod image_buf;
 mod lds_gs;
 mod memory;
 mod operands;
+mod scrub;
 mod salu;
 mod settings;
 mod wave_plan;

@@ -457,8 +457,10 @@ fn end() {
     // Compiled host pipelines kept for the next run.
     #[cfg(windows)]
     victory_gpu::pipeline::save_pipeline_cache();
-    // SAFETY: ends this process, as the console ends a suspended title.
-    unsafe { TerminateProcess(GetCurrentProcess(), 0) };
+    // SAFETY: ends this process, as the console ends a suspended title. A run
+    // asked to start again from the menu leaves [`victory_core::restart::AGAIN`],
+    // which the launcher starts the game again on.
+    unsafe { TerminateProcess(GetCurrentProcess(), victory_core::restart::exit_code(0) as u32) };
 }
 
 pub(crate) fn module() -> HleModule {

@@ -24,27 +24,19 @@ use crate::overlay::{self as overlay, input};
 /// How often the numbers are taken.
 const EVERY: Duration = Duration::from_millis(250);
 
-/// Asks the title's window to close with `WM_CLOSE`, as its own menu does, so
-/// the title's shutdown (and its save) runs. The launcher starts the game
-/// again when the run leaves [`victory_core::restart::AGAIN`].
+/// Asks the title to shut down as its own window's close menu does: a
+/// `WM_SYSCOMMAND` with `SC_CLOSE` on our window, which `lifecycle` turns
+/// into the title's own shutdown — its saves and the pipeline cache — and
+/// ends the process with the run's exit code (the launcher starts the game
+/// again when that is [`victory_core::restart::AGAIN`]).
 fn close_title_window() {
-    use windows_sys::Win32::Foundation::HWND;
-    use windows_sys::Win32::UI::WindowsAndMessaging::{
-        EnumWindows, GetWindowThreadProcessId, IsWindowVisible, PostMessageW, WM_CLOSE,
-    };
-    unsafe extern "system" fn visit(window: HWND, _: isize) -> i32 {
-        let mut owner = 0u32;
-        // SAFETY: plain queries of a window the enumeration gave us.
-        unsafe { GetWindowThreadProcessId(window, &mut owner) };
-        if owner == std::process::id() && unsafe { IsWindowVisible(window) } != 0 {
-            // SAFETY: a visible window of this process; only a message is posted.
-            unsafe { PostMessageW(window, WM_CLOSE, 0, 0) };
-            return 0;
-        }
-        1
+    use windows_sys::Win32::UI::WindowsAndMessaging::{PostMessageW, SC_CLOSE, WM_SYSCOMMAND};
+    let window = crate::overlay::input::window();
+    if window.is_null() {
+        return;
     }
-    // SAFETY: `visit` reads and posts only to windows of this process.
-    unsafe { EnumWindows(Some(visit), 0) };
+    // SAFETY: a message posted to our own window; no memory is passed.
+    unsafe { PostMessageW(window, WM_SYSCOMMAND, SC_CLOSE as usize, 0) };
 }
 
 /// Private committed bytes of the current process.

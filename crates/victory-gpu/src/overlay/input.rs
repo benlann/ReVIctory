@@ -44,6 +44,11 @@ const MOUSE_LEAVE: u32 = 0x02A3;
 static QUEUE: Mutex<Vec<(Raw, Mods)>> = Mutex::new(Vec::new());
 /// The window messages come from.
 static WINDOW: AtomicIsize = AtomicIsize::new(0);
+/// The window the title's messages come from (`0` before one is made).
+pub(crate) fn window() -> windows_sys::Win32::Foundation::HWND {
+    WINDOW.load(Relaxed) as windows_sys::Win32::Foundation::HWND
+}
+
 /// A message has come through [`message`]: the keys are taken there.
 static SEEN: AtomicBool = AtomicBool::new(false);
 /// A high surrogate waiting for its low half.

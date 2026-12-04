@@ -173,6 +173,9 @@ pub fn run(
 
     if execute {
         check_cpu_features()?;
+        // Before anything else lands below 4 GiB: room for the title's
+        // 32-bit graphics heap (`VICTORY_LOW_WINDOW_MB`).
+        victory_hle::modules::xmem::reserve_low_window();
     }
     // A title that relaunched itself: the old process must be gone first.
     victory_hle::modules::lifecycle::wait_for_previous();

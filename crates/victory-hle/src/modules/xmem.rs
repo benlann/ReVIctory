@@ -233,22 +233,38 @@ pub extern "system" fn XMemVirtualAlloc(
             kind |= MEM_WRITE_WATCH;
         }
     }
-    // SAFETY: the title's own arguments, cleaned of console bits; the
-    // parameter points at `requirements`, which outlives the call.
-    let at = unsafe {
-        VirtualAlloc2(
-            GetCurrentProcess(),
-            base,
-            size,
-            kind,
-            protect,
-            if constrained {
-                &mut parameter
-            } else {
-                std::ptr::null_mut()
-            },
-            constrained.into(),
-        )
+    // The title's 32-bit graphics heap (a placeholder reservation below
+    // 4 GiB): from the stretch kept for it at the start, if there is one
+    // ([`reserve_low_window`]).
+    let low_heap = constrained
+        && flags & ADDRESS_32BIT != 0
+        && kind & MEM_RESERVE_PLACEHOLDER != 0
+        && kind & MEM_COMMIT == 0;
+    let early = if low_heap {
+        take_low_window(size, requirements.Alignment)
+    } else {
+        std::ptr::null_mut()
+    };
+    let at = if !early.is_null() {
+        early
+    } else {
+        // SAFETY: the title's own arguments, cleaned of console bits; the
+        // parameter points at `requirements`, which outlives the call.
+        unsafe {
+            VirtualAlloc2(
+                GetCurrentProcess(),
+                base,
+                size,
+                kind,
+                protect,
+                if constrained {
+                    &mut parameter
+                } else {
+                    std::ptr::null_mut()
+                },
+                constrained.into(),
+            )
+        }
     };
     if at.is_null() {
         let error = std::io::Error::last_os_error();
@@ -262,6 +278,9 @@ pub extern "system" fn XMemVirtualAlloc(
                 %error,
                 "XMemVirtualAlloc refused"
             );
+        }
+        if flags & ADDRESS_32BIT != 0 {
+            tracing::warn!(size, below_4_gib = %low_map(), "32-bit memory refused: what holds the address space below 4 GiB");
         }
     }
     if base.is_null() {
@@ -312,6 +331,185 @@ pub extern "system" fn XMemVirtualAlloc(
     }
     note_protection(asked, kind, flags, at as usize, size);
     at
+}
+
+/// The stretch below 4 GiB kept from the start for the title's 32-bit
+/// graphics heap: base and bytes of a placeholder (none: not kept, or
+/// already handed out or let go).
+static LOW_WINDOW: Mutex<Option<(usize, usize)>> = Mutex::new(None);
+
+/// `VICTORY_LOW_WINDOW_MB`: how much address space below 4 GiB to keep at
+/// the start for the title's 32-bit graphics heap (default 256; `0`: none,
+/// as before).
+fn low_window_bytes() -> usize {
+    let mb = std::env::var("VICTORY_LOW_WINDOW_MB").ok().and_then(|v| v.trim().parse::<usize>().ok()).unwrap_or(256);
+    mb.min(2048) * MIB
+}
+
+/// Keeps a stretch of address space below 4 GiB for the title's 32-bit
+/// graphics heap (one placeholder reservation of 185 MB in Grand Theft Auto
+/// VI, asked for once, after the title, its DLLs, the graphics driver and
+/// whatever else the process loads are in place): called first thing on a
+/// run. The heap must be one free stretch below 4 GiB when the title asks;
+/// what lands below 4 GiB before then (DLLs with low preferred bases,
+/// overlays, drivers) can leave no stretch that big, and the title's call
+/// then fails (`XMemVirtualAlloc refused`, flags with bit 4) though
+/// gigabytes of it are free in pieces. Kept as one placeholder, the
+/// stretch is split off for the title's heap ([`take_low_window`]).
+pub fn reserve_low_window() {
+    let bytes = low_window_bytes();
+    if bytes == 0 {
+        return;
+    }
+    let mut requirements = MEM_ADDRESS_REQUIREMENTS {
+        LowestStartingAddress: std::ptr::null_mut(),
+        HighestEndingAddress: u32::MAX as usize as *mut c_void,
+        Alignment: 0,
+    };
+    let mut parameter = MEM_EXTENDED_PARAMETER::default();
+    parameter.Anonymous1._bitfield = MemExtendedParameterAddressRequirements as u64;
+    parameter.Anonymous2.Pointer = (&raw mut requirements).cast();
+    // SAFETY: a new placeholder at an address of the host's choice; the
+    // parameter points at `requirements`, which outlives the call.
+    let at = unsafe {
+        VirtualAlloc2(
+            GetCurrentProcess(),
+            std::ptr::null(),
+            bytes,
+            MEM_RESERVE | MEM_RESERVE_PLACEHOLDER,
+            PAGE_NOACCESS,
+            &mut parameter,
+            1,
+        )
+    };
+    if at.is_null() {
+        let error = std::io::Error::last_os_error();
+        tracing::warn!(
+            mb = bytes / MIB,
+            %error,
+            below_4_gib = %low_map(),
+            "no stretch below 4 GiB kept for the title's 32-bit graphics heap (VICTORY_LOW_WINDOW_MB)"
+        );
+        return;
+    }
+    tracing::info!(
+        at = format_args!("{:#x}", at as usize),
+        mb = bytes / MIB,
+        below_4_gib = %low_map(),
+        "a stretch below 4 GiB kept for the title's 32-bit graphics heap (VICTORY_LOW_WINDOW_MB)"
+    );
+    *LOW_WINDOW.lock().unwrap_or_else(|e| e.into_inner()) = Some((at as usize, bytes));
+}
+
+/// The title's first 32-bit placeholder reservation of `size` bytes: split
+/// off the front of the kept stretch, the rest let go, so that the title
+/// gets one placeholder of its size as from the host. Null (and the stretch
+/// let go, so the host's own search finds it free) if nothing is kept or it
+/// does not fit.
+fn take_low_window(size: usize, align: usize) -> *mut c_void {
+    const K64: usize = 64 << 10;
+    let Some((at, bytes)) = LOW_WINDOW.lock().unwrap_or_else(|e| e.into_inner()).take() else {
+        return std::ptr::null_mut();
+    };
+    let fits = size > 0 && size.is_multiple_of(K64) && size <= bytes && (align == 0 || at.is_multiple_of(align));
+    // SAFETY (both calls): our own placeholder, split at a 64 KiB boundary
+    // inside it, or released whole.
+    let given = unsafe {
+        if !fits {
+            VirtualFree(at as *mut c_void, 0, MEM_RELEASE);
+            false
+        } else if size == bytes {
+            true
+        } else if VirtualFree(at as *mut c_void, size, MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER) != 0 {
+            VirtualFree((at + size) as *mut c_void, 0, MEM_RELEASE);
+            true
+        } else {
+            let error = std::io::Error::last_os_error();
+            tracing::warn!(%error, "the kept stretch below 4 GiB could not be split: let go");
+            VirtualFree(at as *mut c_void, 0, MEM_RELEASE);
+            false
+        }
+    };
+    if given {
+        tracing::info!(
+            at = format_args!("{at:#x}"),
+            size,
+            "the title's 32-bit graphics heap placed in the stretch kept for it at the start"
+        );
+        at as *mut c_void
+    } else {
+        tracing::info!(size, kept = bytes, "the title's 32-bit graphics heap does not fit the stretch kept for it: let go, the host places it");
+        std::ptr::null_mut()
+    }
+}
+
+/// The address space below 4 GiB in one line: free in all, the biggest free
+/// stretch, and the biggest allocations there (base, MB, kind, file).
+fn low_map() -> String {
+    use windows_sys::Win32::System::ProcessStatus::K32GetMappedFileNameW;
+    const LIMIT: usize = 1 << 32;
+    const MEM_FREE: u32 = 0x1_0000;
+    const MEM_IMAGE: u32 = 0x100_0000;
+    const MEM_MAPPED: u32 = 0x4_0000;
+    const MEM_PRIVATE: u32 = 0x2_0000;
+    // SAFETY: the pseudo handle of this process.
+    let process = unsafe { GetCurrentProcess() };
+    let (mut free, mut biggest, mut biggest_at) = (0usize, 0usize, 0usize);
+    // Allocation base -> bytes and kind.
+    let mut held: BTreeMap<usize, (usize, u32)> = BTreeMap::new();
+    let mut here = 0usize;
+    while here < LIMIT {
+        // SAFETY: plain data filled in by the query.
+        let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+        // SAFETY: a valid out pointer of the right size.
+        if unsafe { VirtualQueryEx(process, here as *const c_void, &mut info, size_of_val(&info)) } == 0 {
+            break;
+        }
+        let start = info.BaseAddress as usize;
+        let len = info.RegionSize.min(LIMIT.saturating_sub(start));
+        if info.State == MEM_FREE {
+            free += len;
+            if len > biggest {
+                (biggest, biggest_at) = (len, start);
+            }
+        } else {
+            let entry = held.entry(info.AllocationBase as usize).or_insert((0, info.Type));
+            entry.0 += len;
+        }
+        match start.checked_add(info.RegionSize) {
+            Some(next) if next > here => here = next,
+            _ => break,
+        }
+    }
+    let mut big: Vec<(usize, usize, u32)> = held.into_iter().map(|(base, (len, kind))| (base, len, kind)).collect();
+    big.sort_by_key(|a| std::cmp::Reverse(a.1));
+    let used: usize = big.iter().map(|b| b.1).sum();
+    let mut line = format!(
+        "{} MB free in all, biggest free stretch {} MB at {biggest_at:#x}; {} MB in {} allocations, the biggest:",
+        free / MIB,
+        biggest / MIB,
+        used / MIB,
+        big.len()
+    );
+    for &(base, len, kind) in big.iter().take(10) {
+        let what = match kind {
+            MEM_IMAGE => "image",
+            MEM_MAPPED => "mapped",
+            _ => "private",
+        };
+        // Images and mapped files by their file (private memory has none).
+        let mut name = [0u16; 260];
+        let n = if kind == MEM_PRIVATE {
+            0
+        } else {
+            // SAFETY: a buffer of the length given.
+            unsafe { K32GetMappedFileNameW(process, base as *const c_void, name.as_mut_ptr(), name.len() as u32) as usize }
+        };
+        let file = String::from_utf16_lossy(&name[..n.min(name.len())]);
+        let file = file.rsplit('\\').next().unwrap_or_default();
+        line += &format!(" {base:#x} {} MB {what}{}{file};", len.div_ceil(MIB), if file.is_empty() { "" } else { " " });
+    }
+    line
 }
 
 /// What the title asks for its render-target aliasing pool

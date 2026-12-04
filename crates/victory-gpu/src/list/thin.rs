@@ -29,8 +29,8 @@
 
 use super::*;
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::*};
-use std::sync::{Arc, Condvar, Mutex, OnceLock};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::*};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, Weak};
 
 use crate::descriptor::RtvRecord;
 use crate::draw::{IndexView, VertexView};
@@ -82,6 +82,9 @@ impl Front {
             && !self.submitted
         {
             recording.abandoned.store(true, Release);
+            for later in recording.later_parts() {
+                later.abandoned.store(true, Release);
+            }
         }
         self.words.clear();
     }
@@ -138,11 +141,30 @@ impl Front {
         let fresh = held(&WORDS).pop().unwrap_or_else(|| Vec::with_capacity(CHUNK + 256));
         let words = std::mem::replace(&mut self.words, fresh);
         CHUNKS.fetch_add(1, Relaxed);
-        let schedule = {
-            let mut inner = held(&recording.inner);
-            inner.chunks.push_back(words);
-            !std::mem::replace(&mut inner.scheduled, true)
+        let seq = recording.handed.fetch_add(1, Relaxed);
+        if crate::live::THIN_SPLIT_CHECK.get() || crate::live::THIN_SPLIT.get() {
+            ahead_hand(recording, seq, words.clone());
+        }
+        // (Once the recording is split, what follows goes to the second
+        // thread's part: `Recording::split`.)
+        // (A part gets a later one under its own lock, once: seen without
+        // one under that lock, it is the last.)
+        let mut target = recording.clone();
+        let schedule = loop {
+            let next = {
+                let mut inner = held(&target.inner);
+                match inner.child.clone() {
+                    Some(child) => child,
+                    None => {
+                        inner.chunks.push_back(words);
+                        break !std::mem::replace(&mut inner.scheduled, true);
+                    }
+                }
+            };
+            target = next;
         };
+        let recording = target;
+        let recording = &recording;
         if schedule {
             recording.queued_at.store(micros_now(), Relaxed);
             if urgent_on() && recording.submitted_at.load(Relaxed) != 0 {
@@ -168,6 +190,178 @@ impl Front {
 
 /// Streams' memory to use again.
 static WORDS: Mutex<Vec<Vec<u64>>> = Mutex::new(Vec::new());
+
+/// A recording's words followed ahead of its translation
+/// (`VICTORY_THIN_SPLIT`, `VICTORY_THIN_SPLIT_CHECK`): copies of its pieces
+/// not read yet (by number), whether one of [`AHEAD`]'s threads has it.
+#[derive(Default)]
+struct Ahead {
+    pieces: VecDeque<(u64, Vec<u64>)>,
+    scheduled: bool,
+    /// What the title set, followed from piece 0 on (`VICTORY_THIN_SPLIT_CHECK`;
+    /// `shadow_from_start`: piece 0 was read), and as it stood where each
+    /// piece began (by number): what [`Recording::run`] compares with.
+    shadow: crate::draw::checkpoint::TitleShadow,
+    shadow_from_start: bool,
+    marks: VecDeque<(u64, [u64; crate::draw::checkpoint::PARTS])>,
+    /// The same, whole, where pieces not taken yet begin (`VICTORY_THIN_SPLIT`):
+    /// where a second thread can begin.
+    snaps: VecDeque<(u64, crate::draw::checkpoint::TitleShadow)>,
+}
+
+/// Recordings with words to read ahead, and their threads' wake-up.
+static AHEAD: Mutex<VecDeque<Arc<Recording>>> = Mutex::new(VecDeque::new());
+static AHEAD_WORK: Condvar = Condvar::new();
+
+/// A copy of piece `seq` of `recording` for [`AHEAD`]'s threads.
+fn ahead_hand(recording: &Arc<Recording>, seq: u64, words: Vec<u64>) {
+    static STARTED: OnceLock<()> = OnceLock::new();
+    STARTED.get_or_init(|| {
+        let threads = std::env::var("VICTORY_THIN_FOLLOW_THREADS").ok().and_then(|v| v.parse().ok()).unwrap_or(4usize).clamp(1, 32);
+        for i in 0..threads {
+            if let Err(e) = std::thread::Builder::new().name(format!("victory-ahead-{i}")).spawn(ahead_worker) {
+                tracing::warn!(%e, "a thread reading lists ahead was not made");
+            }
+        }
+        tracing::info!(threads, "list words followed ahead by threads of ours, for where a list can be split (VICTORY_THIN_SPLIT)");
+    });
+    let schedule = {
+        let mut ahead = held(&recording.ahead);
+        ahead.pieces.push_back((seq, words));
+        !std::mem::replace(&mut ahead.scheduled, true)
+    };
+    if schedule {
+        held(&AHEAD).push_back(recording.clone());
+        AHEAD_WORK.notify_one();
+    }
+}
+
+fn ahead_worker() {
+    loop {
+        let recording = {
+            let mut queue = held(&AHEAD);
+            loop {
+                if let Some(r) = queue.pop_front() {
+                    break r;
+                }
+                queue = AHEAD_WORK.wait(queue).unwrap_or_else(|e| e.into_inner());
+            }
+        };
+        if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| recording.read_ahead())).is_err() {
+            tracing::warn!("a thread reading a list ahead panicked");
+        }
+    }
+}
+
+impl Recording {
+    /// Follows its pieces handed to [`AHEAD`], in order: what the title
+    /// set where each begins ([`Ahead::marks`], [`Ahead::snaps`]).
+    fn read_ahead(&self) {
+        loop {
+            let (seq, words) = {
+                let mut ahead = held(&self.ahead);
+                let Some((seq, words)) = ahead.pieces.pop_front() else {
+                    ahead.scheduled = false;
+                    return;
+                };
+                (seq, words)
+            };
+            let (check, split) = (crate::live::THIN_SPLIT_CHECK.get(), crate::live::THIN_SPLIT.get());
+            if check || split {
+                let mut ahead = held(&self.ahead);
+                let ahead = &mut *ahead;
+                if seq == 0 {
+                    ahead.shadow = Default::default();
+                    ahead.shadow_from_start = true;
+                }
+                if ahead.shadow_from_start {
+                    if check && seq > 0 && ahead.marks.len() < 4096 {
+                        ahead.marks.push_back((seq, ahead.shadow.digest()));
+                    }
+                    if split && seq > self.taken.load(Relaxed) && self.kind == 0 {
+                        let taken = self.taken.load(Relaxed);
+                        while ahead.snaps.front().is_some_and(|s| s.0 < taken) || ahead.snaps.len() >= 256 {
+                            ahead.snaps.pop_front();
+                        }
+                        ahead.snaps.push_back((seq, ahead.shadow.clone()));
+                    }
+                    follow_words(&words, &mut ahead.shadow);
+                }
+            }
+        }
+    }
+}
+
+/// What words of a stream set that [`crate::draw::State`] keeps of the
+/// title's calls, followed into `shadow` as [`translate`] reads them
+/// (`VICTORY_THIN_SPLIT_CHECK`).
+#[cfg(windows)]
+fn follow_words(stream: &[u64], shadow: &mut crate::draw::checkpoint::TitleShadow) {
+    use windows::Win32::Foundation::RECT;
+    use windows::Win32::Graphics::Direct3D12::D3D12_VIEWPORT;
+    fn items<T>(w: &[u64], from: usize, count: usize) -> &[T] {
+        let p: *const T = at(w, from, count);
+        if p.is_null() || count == 0 {
+            return &[];
+        }
+        // SAFETY: the stream holds them, as `translate` reads them.
+        unsafe { std::slice::from_raw_parts(p, count) }
+    }
+    let mut i = 0;
+    while i < stream.len() {
+        let (op, len) = (stream[i] & 0xffff, (stream[i] >> 16) as usize);
+        let Some(w) = stream.get(i + 1..i + 1 + len) else { return };
+        i += 1 + len;
+        let word = |k: usize| w.get(k).copied().unwrap_or(0);
+        let n = word(0) as usize;
+        match op {
+            RESET => shadow.reset(word(0)),
+            n2 if n2 == Plain::SET_PIPELINE as u64 => shadow.set_pipeline(word(0)),
+            n2 if n2 == Plain::SAMPLE_MASK as u64 => {
+                if super::sample_mask_on() {
+                    shadow.set_sample_mask(word(0));
+                }
+            }
+            n2 if n2 == Plain::TOPOLOGY as u64 => shadow.set_topology(word(0) as u32),
+            n2 if n2 == Plain::STENCIL_REF as u64 => shadow.set_stencil_ref(word(0) as u32),
+            n2 if n2 == Plain::DEPTH_BOUNDS as u64 => shadow.set_depth_bounds(Word::unword(word(0)), Word::unword(word(1))),
+            n2 if n2 == Plain::GRAPHICS_TABLE as u64 => shadow.set_table(false, word(0) as u32, word(1)),
+            n2 if n2 == Plain::COMPUTE_TABLE as u64 => shadow.set_table(true, word(0) as u32, word(1)),
+            n2 if n2 == Plain::GRAPHICS_VIEW as u64 => shadow.set_view(false, word(0) as u32, word(1)),
+            n2 if n2 == Plain::COMPUTE_VIEW as u64 => shadow.set_view(true, word(0) as u32, word(1)),
+            n2 if n2 == Plain::GRAPHICS_CONSTANT as u64 => shadow.set_constants(false, word(0) as u32, &[word(1) as u32], word(2) as u32),
+            n2 if n2 == Plain::COMPUTE_CONSTANT as u64 => shadow.set_constants(true, word(0) as u32, &[word(1) as u32], word(2) as u32),
+            VIEWPORTS => shadow.set_viewports(items::<D3D12_VIEWPORT>(w, 1, n)),
+            SCISSORS => shadow.set_scissors(items::<RECT>(w, 1, n)),
+            BLEND_FACTOR => shadow.set_blend_factor(items::<[f32; 4]>(w, 1, n).first()),
+            HEAPS => shadow.set_heaps(items::<u64>(w, 1, n)),
+            COMPUTE_CONSTANTS => shadow.set_constants(true, w[0] as u32, items::<u32>(w, 2, w[1] as usize), (w[0] >> 32) as u32),
+            GRAPHICS_CONSTANTS => shadow.set_constants(false, w[0] as u32, items::<u32>(w, 2, w[1] as usize), (w[0] >> 32) as u32),
+            INDEX_BUFFER => shadow.set_index_buffer(items::<crate::draw::IndexView>(w, 1, n).first()),
+            VERTEX_BUFFERS => {
+                let (start, count) = (w[0] as u32, (w[0] >> 32) as u32);
+                if w[1] != 0 {
+                    shadow.set_vertex_buffers(start, Some(items::<crate::draw::VertexView>(w, 2, count as usize)), count);
+                } else {
+                    shadow.set_vertex_buffers(start, None, count);
+                }
+            }
+            TARGETS => {
+                let mut handles = [0u64; 8];
+                let place = |k: usize| w[3 + k * RECORD..].as_ptr() as u64;
+                for (k, h) in handles.iter_mut().enumerate().take(n) {
+                    if w[1] >> k & 1 != 0 {
+                        *h = place(k);
+                    }
+                }
+                let depth = if w[2] != 0 { place(n) } else { 0 };
+                shadow.set_targets(&handles[..n.min(8)], depth);
+            }
+            _ => {}
+        }
+    }
+}
+
 /// Recordings with words to translate.
 static READY: Mutex<VecDeque<Arc<Recording>>> = Mutex::new(VecDeque::new());
 /// Recordings the title submitted that wait to be translated, in the order
@@ -415,6 +609,29 @@ pub(crate) struct Recording {
     /// microseconds its threads waited for locks meanwhile ([`WAITED`]).
     work: AtomicU64,
     waited: AtomicU64,
+    /// Pieces handed over, pieces taken to translate (in order, so a piece
+    /// numbered below `taken` is translated or being translated).
+    handed: AtomicU64,
+    taken: AtomicU64,
+    /// Pieces queued behind its thread when it took one: the most; the first
+    /// piece taken with [`DEEP`] or more behind it (`u64::MAX`: none), and
+    /// pieces taken so (where a second thread could have begun).
+    backlog: AtomicU64,
+    deep_from: AtomicU64,
+    deep: AtomicU64,
+    /// Its words read ahead of its translation ([`ahead_hand`]).
+    ahead: Mutex<Ahead>,
+    /// Of the later part of a split recording: the recording it is part of
+    /// ([`Recording::split`]); the records its targets were given at its
+    /// start (its state points into them).
+    parent: OnceLock<Weak<Recording>>,
+    records: Mutex<Box<[u64]>>,
+    /// Of a split recording: parts not translated to their end yet.
+    segments_left: AtomicU32,
+    /// Of a later part: the number its first piece has in the whole
+    /// recording, and which part it is (1: the first later one).
+    base: AtomicU64,
+    part: AtomicU32,
     /// Claimed once by an R2 `SubmissionPrep` (prevents background inspection
     /// if the same recording is ever submitted twice without reset).
     prep_claimed: AtomicBool,
@@ -426,7 +643,7 @@ pub(crate) struct Recording {
 /// took over [`LONG_LIST_US`]. A recording is translated by one thread at a
 /// time, in order: such a list is what the submitting thread waits for
 /// while the other threads have nothing to do.
-static LONGEST: Mutex<Longest> = Mutex::new(Longest { busy: 0, calls: 0, span: 0, work: 0, waited: 0, kind: 0 });
+static LONGEST: Mutex<Longest> = Mutex::new(Longest { busy: 0, calls: 0, span: 0, work: 0, waited: 0, kind: 0, pieces: 0, backlog: 0, deep_from: 0, deep: 0 });
 
 /// What [`LONGEST`] keeps of a recording: microseconds translating, calls,
 /// microseconds from its first words to its end, draws and dispatches,
@@ -440,8 +657,32 @@ struct Longest {
     work: u64,
     waited: u64,
     kind: u32,
+    /// Its pieces, the most queued behind its thread, the first taken with
+    /// [`DEEP`] or more behind it, pieces taken so.
+    pieces: u64,
+    backlog: u64,
+    deep_from: u64,
+    deep: u64,
 }
 static LONG_LISTS: AtomicU64 = AtomicU64::new(0);
+/// Pieces queued behind a translating thread from which a second could take
+/// the rest ([`Recording::deep`]).
+const DEEP: u64 = 4;
+/// Pieces queued behind a translating thread from which a second takes
+/// some (`VICTORY_THIN_SPLIT`).
+const SPLIT_MIN: u64 = 8;
+/// Since the last line: recordings split, pieces moved to second threads,
+/// second parts begun with a state not the title's, splits not made for
+/// want of where to begin.
+static SPLITS: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+
+/// The most parts a recording is split into (`VICTORY_THIN_SPLIT_PARTS`,
+/// 4; each later part can be split again while it has [`SPLIT_MIN`]
+/// pieces behind its thread).
+fn split_parts() -> u32 {
+    static PARTS: OnceLock<u32> = OnceLock::new();
+    *PARTS.get_or_init(|| std::env::var("VICTORY_THIN_SPLIT_PARTS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(4u32).clamp(2, 16))
+}
 const LONG_LIST_US: u64 = 8_000;
 /// Since the last line: submitted recordings that waited for a thread
 /// (among [`READY`] or [`URGENT`] after their submission), the microseconds
@@ -462,6 +703,10 @@ struct Inner {
     back: usize,
     /// That list was closed by the stream.
     closed: bool,
+    /// The part of it a second thread translates, once split
+    /// ([`Recording::split`]), and whether this one's part is translated.
+    child: Option<Arc<Recording>>,
+    first_done: bool,
     /// Callbacks invoked once `closed` becomes true (used by R2 / M4 to detect
     /// the exact instant all recordings of a submission finish translating).
     on_done: Vec<Box<dyn FnOnce() + Send>>,
@@ -482,6 +727,17 @@ impl Recording {
             began: AtomicU64::new(0),
             work: AtomicU64::new(0),
             waited: AtomicU64::new(0),
+            handed: AtomicU64::new(0),
+            taken: AtomicU64::new(0),
+            backlog: AtomicU64::new(0),
+            deep_from: AtomicU64::new(u64::MAX),
+            deep: AtomicU64::new(0),
+            ahead: Mutex::default(),
+            parent: OnceLock::new(),
+            records: Mutex::default(),
+            segments_left: AtomicU32::new(0),
+            base: AtomicU64::new(0),
+            part: AtomicU32::new(0),
             prep_claimed: AtomicBool::new(false),
         }
     }
@@ -538,12 +794,138 @@ impl Recording {
                 work: self.work.load(Relaxed),
                 waited: self.waited.load(Relaxed),
                 kind: self.kind,
+                pieces: self.handed.load(Relaxed),
+                backlog: self.backlog.load(Relaxed),
+                deep_from: self.deep_from.load(Relaxed),
+                deep: self.deep.load(Relaxed),
             };
         }
     }
 
     pub(crate) fn done(&self) -> bool {
         self.done.load(Acquire)
+    }
+
+    /// Before piece `seq` is translated into `back`: what the words before
+    /// it say the title set, against the state they left
+    /// (`VICTORY_THIN_SPLIT_CHECK`).
+    #[cfg(windows)]
+    fn check(&self, seq: u64, back: This) {
+        use crate::draw::checkpoint::{COUNTS, compared};
+        let mark = {
+            let mut ahead = held(&self.ahead);
+            while ahead.marks.front().is_some_and(|m| m.0 < seq) {
+                ahead.marks.pop_front();
+            }
+            ahead.marks.front().filter(|m| m.0 == seq).map(|m| m.1)
+        };
+        let (Some(mark), Some(state)) = (mark, super::title_digest(back)) else {
+            COUNTS[2].fetch_add(1, Relaxed);
+            return;
+        };
+        compared(mark, state);
+    }
+
+    /// With [`SPLIT_MIN`] or more pieces queued behind this thread after
+    /// piece `seq` (`left` of them): a second thread takes those from about
+    /// the middle on, and what the title hands over from now on, into a
+    /// list of ours of its own begun where they begin (what the title set
+    /// there, followed from the words: [`Ahead::snaps`]). Its host lists
+    /// run after this one's ([`super::join_split`]). Once per recording.
+    #[cfg(windows)]
+    fn split(self: &Arc<Self>, seq: u64, left: u64) {
+        if self.abandoned.load(Acquire) || held(&self.inner).child.is_some() {
+            return;
+        }
+        let part = self.part.load(Relaxed);
+        if part + 1 >= split_parts() {
+            return;
+        }
+        // (Pieces are numbered in the whole recording, whose first part
+        // follows what the title set.)
+        let Some(root) = self.root() else { return };
+        let seq = seq + self.base.load(Relaxed);
+        let target = seq + 1 + left / 2;
+        let snap = {
+            let ahead = held(&root.ahead);
+            ahead
+                .snaps
+                .iter()
+                .filter(|(s, _)| *s > seq + 1 && *s <= seq + left)
+                .min_by_key(|(s, _)| s.abs_diff(target))
+                .map(|(s, shadow)| (*s, shadow.clone()))
+        };
+        let Some((at, shadow)) = snap else {
+            SPLITS[3].fetch_add(1, Relaxed);
+            return;
+        };
+        let child = Arc::new(Recording::new(self.kind));
+        let _ = child.parent.set(Arc::downgrade(self));
+        child.base.store(at, Relaxed);
+        child.part.store(part + 1, Relaxed);
+        let back = back_list(self.kind);
+        let mut records = Box::default();
+        if !super::begin_split(back, &shadow, &mut records) {
+            SPLITS[2].fetch_add(1, Relaxed);
+            static SAID: std::sync::Once = std::sync::Once::new();
+            SAID.call_once(|| tracing::warn!("a split list's second part began with a state other than the title's (VICTORY_THIN_SPLIT)"));
+        }
+        *held(&child.records) = records;
+        child.submitted_at.store(self.submitted_at.load(Relaxed), Relaxed);
+        self.segments_left.store(2, Release);
+        let moved = {
+            let mut inner = held(&self.inner);
+            let from = (at - seq - 1) as usize;
+            let seq = seq - self.base.load(Relaxed);
+            let _ = seq;
+            let mut later = held(&child.inner);
+            later.back = back as usize;
+            if from >= inner.chunks.len() {
+                // (Cannot be: the pieces after `seq` are this thread's.)
+                drop(later);
+                drop(inner);
+                self.segments_left.store(0, Release);
+                return;
+            }
+            later.chunks = inner.chunks.split_off(from);
+            later.scheduled = true;
+            let moved = later.chunks.len() as u64;
+            drop(later);
+            inner.child = Some(child.clone());
+            moved
+        };
+        if self.abandoned.load(Acquire) {
+            child.abandoned.store(true, Release);
+        }
+        SPLITS[0].fetch_add(1, Relaxed);
+        SPLITS[1].fetch_add(moved, Relaxed);
+        SPLITS[4].fetch_max(u64::from(part) + 2, Relaxed);
+        child.queued_at.store(micros_now(), Relaxed);
+        if urgent_on() && child.submitted_at.load(Relaxed) != 0 {
+            let _ready = held(&READY);
+            held(&URGENT).push_back(child);
+            URGENT_LEN.fetch_add(1, Relaxed);
+        } else {
+            held(&READY).push_back(child);
+        }
+        WORK.notify_one();
+    }
+
+    /// One part of a split recording is translated to its end: with both,
+    /// the second's host lists join the first's, and it is done.
+    fn segment_done(&self) {
+        if self.segments_left.fetch_sub(1, AcqRel) != 1 {
+            return;
+        }
+        let (first, child) = {
+            let inner = held(&self.inner);
+            (inner.back as This, inner.child.clone())
+        };
+        let Some(child) = child else { return };
+        let second = held(&child.inner).back as This;
+        #[cfg(windows)]
+        super::join_split(first, second);
+        self.whole(held(&self.inner));
     }
 
     /// Waits until it is translated. While waiting on a non-translator thread
@@ -577,7 +959,7 @@ impl Recording {
     /// when submitted `URGENT` recordings are waiting for a worker.
     fn run(self: &Arc<Self>) {
         loop {
-            let (chunk, back) = {
+            let (chunk, back, seq, left) = {
                 let mut inner = held(&self.inner);
                 if self.submitted_at.load(Relaxed) == 0
                     && self.calls.load(Relaxed) < 512
@@ -589,18 +971,41 @@ impl Recording {
                     WORK.notify_one();
                     return;
                 }
-                let Some(chunk) = inner.chunks.pop_front() else {
+                // Pieces queued behind the one taken now.
+                let left = inner.chunks.len().saturating_sub(1) as u64;
+                let mut seq = 0;
+                let Some(chunk) = inner.chunks.pop_front().inspect(|_| {
+                    seq = self.taken.fetch_add(1, Relaxed);
+                    self.backlog.fetch_max(left, Relaxed);
+                    if left >= DEEP {
+                        self.deep.fetch_add(1, Relaxed);
+                        self.deep_from.fetch_min(seq, Relaxed);
+                    }
+                }) else {
                     inner.scheduled = false;
                     if inner.waiting_for_back {
                         self.moved.notify_all();
+                    }
+                    // (Split: this part is all there is of it.)
+                    if inner.child.is_some() && !std::mem::replace(&mut inner.first_done, true) {
+                        drop(inner);
+                        self.segment_done();
                     }
                     return;
                 };
                 if inner.back == 0 {
                     inner.back = back_list(self.kind) as usize;
                 }
-                (chunk, inner.back as This)
+                (chunk, inner.back as This, seq, left)
             };
+            #[cfg(windows)]
+            if seq > 0 && crate::live::THIN_SPLIT_CHECK.get() && self.parent.get().is_none() {
+                self.check(seq, back);
+            }
+            #[cfg(windows)]
+            if left >= SPLIT_MIN && crate::live::THIN_SPLIT.get() && self.kind == 0 {
+                self.split(seq, left);
+            }
             let began = std::time::Instant::now();
             if self.began.load(Relaxed) == 0 {
                 self.began.store(micros_now(), Relaxed);
@@ -617,6 +1022,53 @@ impl Recording {
             let mut inner = held(&self.inner);
             inner.kept.push(chunk);
             if closed {
+                self.whole(inner);
+            }
+        }
+    }
+
+    /// Translated to its end, with its later parts joined to it: a later
+    /// part tells the one before it ([`Recording::segment_done`]); the
+    /// recording is done.
+    fn whole(&self, mut inner: std::sync::MutexGuard<'_, Inner>) {
+        if let Some(parent) = self.parent.get().and_then(Weak::upgrade) {
+            inner.closed = true;
+            let kept = std::mem::take(&mut inner.kept);
+            self.done.store(true, Release);
+            self.moved.notify_all();
+            drop(inner);
+            give_back(kept);
+            self.finished();
+            parent.segment_done();
+            return;
+        }
+        self.complete(inner);
+    }
+
+    /// The first part of a recording (itself if it is not a later one).
+    fn root(self: &Arc<Self>) -> Option<Arc<Recording>> {
+        let mut at = self.clone();
+        while let Some(parent) = at.parent.get() {
+            at = parent.upgrade()?;
+        }
+        Some(at)
+    }
+
+    /// Its later parts, in order.
+    fn later_parts(&self) -> Vec<Arc<Recording>> {
+        let mut out: Vec<Arc<Recording>> = Vec::new();
+        let mut next = held(&self.inner).child.clone();
+        while let Some(c) = next {
+            next = held(&c.inner).child.clone();
+            out.push(c);
+        }
+        out
+    }
+
+    /// Translated to its end (all parts of a split one, joined).
+    fn complete(&self, mut inner: std::sync::MutexGuard<'_, Inner>) {
+        {
+            {
                 inner.closed = true;
                 let kept = std::mem::take(&mut inner.kept);
                 let callbacks = std::mem::take(&mut inner.on_done);
@@ -752,6 +1204,9 @@ pub(crate) fn submitted(lists: &[This]) -> Arc<[Arc<Recording>]> {
                 && !r.done()
             {
                 r.submitted_at.store(micros_now(), Relaxed);
+                for later in r.later_parts() {
+                    later.submitted_at.store(micros_now(), Relaxed);
+                }
             }
             front.close();
             front.submitted = true;
@@ -760,6 +1215,9 @@ pub(crate) fn submitted(lists: &[This]) -> Arc<[Arc<Recording>]> {
                 && !r.done()
             {
                 hurry(r);
+                for later in r.later_parts() {
+                    hurry(&later);
+                }
             }
             recording
         })
@@ -778,8 +1236,8 @@ pub(crate) fn line(frames: f64) {
     tracing::info!(
         "list calls translated by threads of ours per frame (VICTORY_THIN): {:.0} in {:.1} ms (all threads), {:.1} lists, {:.1} pieces; left in the middle {:.2}; \
          submitted before translated: {:.1} lists, {:.1} ms late in all, the latest {:.1} ms, moved ahead (VICTORY_THIN_URGENT) {:.1}; \
-         of them waiting for a thread {:.1} ms in all, the longest {:.1} ms; the longest list since the last line {:.1} ms translating ({} calls, {} of them draws and dispatches, {:.1} ms waiting for locks, a {} list; {:.1} ms from its first words translated to its end), \
-         {:.2} lists over {} ms a frame; per-draw work found done (VICTORY_DRAW_MEMO): {}; \
+         of them waiting for a thread {:.1} ms in all, the longest {:.1} ms; the longest list since the last line {:.1} ms translating ({} calls, {} of them draws and dispatches, {:.1} ms waiting for locks, a {} list; {:.1} ms from its first words translated to its end; {} pieces, at most {} queued behind its thread, {} pieces taken with {} or more behind, from piece {}), \
+         {:.2} lists over {} ms a frame; per-draw work found done (VICTORY_DRAW_MEMO): {}; split check (VICTORY_THIN_SPLIT_CHECK): {}; split (VICTORY_THIN_SPLIT): {}; \
          on these threads (all of them, per frame): {}; {}; read backs given a buffer let go of before {} of {} since the start (VICTORY_READ_BACK_POOL), \
          copies of textures back asked for during a change of mapping, not waited for, {} (VICTORY_TEXBACK_NOWAIT); \
          since the start: textures' mapped bytes answered from what the thread kept {} of {} (VICTORY_MAPPED_CACHE), \
@@ -807,9 +1265,31 @@ pub(crate) fn line(frames: f64) {
             _ => "other",
         },
         longest.span as f64 / 1000.0,
+        longest.pieces,
+        longest.backlog,
+        longest.deep,
+        DEEP,
+        if longest.deep_from == u64::MAX { String::from("none") } else { longest.deep_from.to_string() },
         LONG_LISTS.swap(0, Relaxed) as f64 / frames,
         LONG_LIST_US / 1000,
         crate::draw::memo_line(frames),
+        crate::draw::checkpoint::line(frames),
+        {
+            let v = SPLITS.each_ref().map(|c| c.swap(0, Relaxed));
+            if !crate::live::THIN_SPLIT.get() && v[0] == 0 {
+                String::from("off")
+            } else {
+                format!(
+                    "{:.2} splits, {:.1} pieces to later parts' threads, later parts begun wrong {}, not split for want of a checkpoint {:.2}, at most {} parts of one list (of {})",
+                    v[0] as f64 / frames,
+                    v[1] as f64 / frames,
+                    v[2],
+                    v[3] as f64 / frames,
+                    v[4],
+                    split_parts()
+                )
+            }
+        },
         costs_line(frames),
         crate::shadow::held_line(frames),
         crate::host::READ_BACK_COUNTS[0].load(Relaxed),
@@ -848,7 +1328,9 @@ pub(crate) fn for_external(this: This) -> Option<This> {
         return None;
     }
     front.hand_over();
-    let recording = front.recording.as_ref()?;
+    let recording = front.recording.clone()?;
+    // (Split: the current position is in the second part.)
+    let recording = recording.later_parts().pop().unwrap_or(recording);
     let mut inner = held(&recording.inner);
     if inner.scheduled {
         inner.waiting_for_back = true;
@@ -1428,6 +1910,75 @@ mod tests {
         // SAFETY: as above.
         assert_eq!(unsafe { *at::<[u32; 3]>(&w[1..], 2, 3) }, [7, 8, 9]);
         assert!(at::<u32>(&w[1..], 2, 0).is_null());
+    }
+
+    /// What the words of a stream set, followed as a split part begins from,
+    /// is what the same calls set directly.
+    #[test]
+    fn following_a_stream_gives_what_the_title_set() {
+        use crate::draw::checkpoint::TitleShadow;
+        let mut f = Front::default();
+        f.recording = Some(Arc::new(Recording::new(0)));
+        f.put(RESET, &[0x1000]);
+        f.put(Plain::SET_PIPELINE as u64, &[0x2000]);
+        f.put(Plain::GRAPHICS_TABLE as u64, &[2, 0xabc0]);
+        f.put(Plain::COMPUTE_VIEW as u64, &[1, 0x5000]);
+        f.put(Plain::GRAPHICS_CONSTANT as u64, &[0, 7, 3]);
+        f.put_with(GRAPHICS_CONSTANTS, &[1 | 2 << 32, 3], &[bytes_of([4u32, 5, 6].as_ptr(), 3)]);
+        f.put(Plain::TOPOLOGY as u64, &[4]);
+        f.put(Plain::STENCIL_REF as u64, &[9]);
+        let viewport = [1.0f32, 2.0, 3.0, 4.0, 0.0, 1.0];
+        f.put_with(VIEWPORTS, &[1], &[bytes_of(viewport.as_ptr(), 6)]);
+        f.put_with(VERTEX_BUFFERS, &[3 | 1 << 32, 0], &[]);
+        let words = std::mem::take(&mut f.words);
+
+        let mut followed = TitleShadow::default();
+        follow_words(&words, &mut followed);
+
+        let mut direct = TitleShadow::default();
+        direct.reset(0x1000);
+        direct.set_pipeline(0x2000);
+        direct.set_table(false, 2, 0xabc0);
+        direct.set_view(true, 1, 0x5000);
+        direct.set_constants(false, 0, &[7], 3);
+        direct.set_constants(false, 1, &[4, 5, 6], 2);
+        direct.set_topology(4);
+        direct.set_stencil_ref(9);
+        // SAFETY: plain data of the same layout.
+        direct.set_viewports(&[unsafe { std::mem::transmute::<[f32; 6], D3D12_VIEWPORT>(viewport) }]);
+        direct.set_vertex_buffers(3, None, 1);
+        assert_eq!(followed.digest(), direct.digest());
+
+        // A call left out is told apart: the stream without its last two
+        // (the viewports, 5 words, and the vertex buffers cleared, 3 words).
+        let mut short = TitleShadow::default();
+        follow_words(&words[..words.len() - 8], &mut short);
+        assert_ne!(short.digest(), direct.digest());
+    }
+
+    /// Once a recording is split, what the title hands over goes to its last
+    /// part, not to the part before it.
+    #[test]
+    fn hand_over_goes_to_the_last_part() {
+        let first = Arc::new(Recording::new(0));
+        let second = Arc::new(Recording::new(0));
+        let third = Arc::new(Recording::new(0));
+        held(&first.inner).child = Some(second.clone());
+        held(&second.inner).child = Some(third.clone());
+        // (Not scheduled: nothing goes among `READY`.)
+        for r in [&first, &second, &third] {
+            held(&r.inner).scheduled = true;
+        }
+        let mut f = Front::default();
+        f.recording = Some(first.clone());
+        f.put(Plain::TOPOLOGY as u64, &[4]);
+        f.hand_over();
+        assert!(held(&first.inner).chunks.is_empty());
+        assert!(held(&second.inner).chunks.is_empty());
+        assert_eq!(held(&third.inner).chunks.len(), 1);
+        let later: Vec<_> = first.later_parts().iter().map(Arc::as_ptr).collect();
+        assert_eq!(later, [Arc::as_ptr(&second), Arc::as_ptr(&third)]);
+        f.recording = None;
     }
 
     /// A view's record is the one at the call, also if its slot is written

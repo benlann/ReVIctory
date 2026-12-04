@@ -334,6 +334,21 @@ pub(crate) static OCCLUSION_FAR: LiveBool =
 /// from VIda: trees vanishing for a frame).
 pub(crate) static SNAPSHOT_UAV_TABLES: LiveBool =
     LiveBool::new("VICTORY_SNAPSHOT_UAV_TABLES", || std::env::var_os("VICTORY_SNAPSHOT_UAV_TABLES").is_none_or(|v| v != "0"));
+/// A big list translated by several threads (`crate::list::thin`
+/// `Recording::split`; `VICTORY_THIN_SPLIT=1`; off by default): with
+/// [`crate::list::thin`]'s `SPLIT_MIN` or more pieces of a direct list queued
+/// behind its translating thread, another thread takes the later ones into a
+/// list of ours of its own, begun with what the title set where they begin
+/// (followed from the words, `crate::draw::checkpoint`). Its host lists run
+/// right after the first part's, in recording order.
+pub(crate) static THIN_SPLIT: LiveBool =
+    LiveBool::new("VICTORY_THIN_SPLIT", || std::env::var_os("VICTORY_THIN_SPLIT").is_some_and(|v| v == "1"));
+/// What the title set, followed from a list's words, compared with the
+/// translating thread's state where each piece begins: the evidence that
+/// [`THIN_SPLIT`] begins its parts right (`VICTORY_THIN_SPLIT_CHECK=1`; off
+/// by default; nothing is split by it).
+pub(crate) static THIN_SPLIT_CHECK: LiveBool =
+    LiveBool::new("VICTORY_THIN_SPLIT_CHECK", || std::env::var_os("VICTORY_THIN_SPLIT_CHECK").is_some_and(|v| v == "1"));
 /// Texture refreshes (`crate::texture`): not waiting for the runtime's
 /// remapping, and hot textures.
 pub(crate) static TEXTURE_NO_WAIT: LiveBool =
@@ -679,7 +694,7 @@ const fn number(value: &'static LiveF32, min: f32, max: f32, decimals: usize, un
 
 /// The switches the menu can change, in the order shown.
 pub(crate) fn entries() -> &'static [Entry] {
-    static ENTRIES: [Entry; 39] = [
+    static ENTRIES: [Entry; 41] = [
         Entry {
             group: "Lighting",
             label: "Indirect light",
@@ -860,6 +875,20 @@ pub(crate) fn entries() -> &'static [Entry] {
             label: "Trees: copy culling tables",
             description: "Copies UAV tables used by culling passes at record time so the game rewriting its slots for the next frame cannot send culling results into the wrong buffer or null (trees, terrain pieces and shadows vanishing for a frame).",
             kind: Kind::Bool(&SNAPSHOT_UAV_TABLES),
+            apply: None,
+        },
+        Entry {
+            group: "Pipelines",
+            label: "Thin: check split points (no split)",
+            description: "Diagnostics for splitting a big list across threads: spare threads follow what the game sets in each list and compare it with the translating thread's state at each piece. Nothing is split; it only logs matches and mismatches (STATS log).",
+            kind: Kind::Bool(&THIN_SPLIT_CHECK),
+            apply: None,
+        },
+        Entry {
+            group: "Pipelines",
+            label: "Thin: split the big list across threads",
+            description: "Experimental: when a direct list has 8 or more pieces waiting behind its translating thread, another thread takes the later half, starting from the state the game set (followed from its words), into a host list of its own that runs right after the first; a later part can split again, up to 4 parts (VICTORY_THIN_SPLIT_PARTS). Lowers the 'thin' wait on lists of thousands of draws. Watch for flicker or wrong textures.",
+            kind: Kind::Bool(&THIN_SPLIT),
             apply: None,
         },
         Entry {

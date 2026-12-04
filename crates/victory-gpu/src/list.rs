@@ -144,6 +144,10 @@ struct List {
 struct Part {
     waits: Vec<ValueWait>,
     host: crate::host::HostList,
+    /// The draw state the part was translated with, if not the list's own
+    /// (the first of a list split across threads, `join_split`): its dynamic
+    /// slots go with the part.
+    state: Option<crate::draw::State>,
 }
 const _: () = assert!(offset_of!(List, put) == 0x18);
 const _: () = assert!(offset_of!(List, pipeline_shadow) + 32 == 0x560);
@@ -436,12 +440,65 @@ fn cut(this: This, wait: ValueWait) {
     }
     if let Some(done) = list.host.replace(fresh) {
         let waits = std::mem::replace(&mut list.gate, vec![wait]);
-        list.earlier.push(Part { waits, host: done });
+        list.earlier.push(Part { waits, host: done, state: None });
     }
     // What the title set so far, on the new host list.
     if list.host.is_some() {
         with_state(this, |host, s| s.replay(host));
     }
+}
+
+/// List `second` translated the later pieces of a recording whose earlier
+/// ones went to `first` (`VICTORY_THIN_SPLIT`): `first`'s host list so far
+/// is closed and becomes a part of it, with its own draw state, and
+/// `second`'s parts, host list, draw state and upload memory follow, in
+/// order, as if one thread had translated them all into `first`. `second`
+/// is left with nothing.
+#[cfg(windows)]
+pub(crate) fn join_split(first: This, second: This) {
+    if first.is_null() || second.is_null() || first == second {
+        return;
+    }
+    // SAFETY: two of our lists, translated and not recorded into by anyone.
+    let (a, b) = unsafe { (&mut *first.cast_mut().cast::<List>(), &mut *second.cast_mut().cast::<List>()) };
+    let state = std::mem::take(&mut *a.state.lock().unwrap_or_else(|e| e.into_inner()));
+    if let Some(host) = a.host.take() {
+        host.close();
+        let waits = std::mem::take(&mut a.gate);
+        a.earlier.push(Part { waits, host, state: Some(state) });
+    } else {
+        drop(state);
+    }
+    a.earlier.append(&mut b.earlier);
+    a.gate = std::mem::take(&mut b.gate);
+    a.host = b.host.take();
+    *a.state.lock().unwrap_or_else(|e| e.into_inner()) = std::mem::take(&mut *b.state.lock().unwrap_or_else(|e| e.into_inner()));
+    let mut moved = std::mem::take(&mut *b.uploads.lock().unwrap_or_else(|e| e.into_inner()));
+    a.uploads.lock().unwrap_or_else(|e| e.into_inner()).append(&mut moved);
+}
+
+/// Begins list `this` (a list of ours nobody records into) where a split
+/// recording's later pieces start: reset, then given what the title set
+/// there (`VICTORY_THIN_SPLIT`). Whether its state then says that.
+#[cfg(windows)]
+pub(crate) fn begin_split(this: This, at: &crate::draw::checkpoint::TitleShadow, records: &mut Box<[u64]>) -> bool {
+    let allocator: This = std::ptr::NonNull::<u64>::dangling().as_ptr().cast_const().cast();
+    reset(this, allocator, std::ptr::null());
+    let mut same = false;
+    with_state(this, |host, state| same = at.apply(host, state, records));
+    same
+}
+
+/// What the title set in list `this`, as [`crate::draw::State::title_digest`]
+/// says it (`VICTORY_THIN_SPLIT_CHECK`).
+#[cfg(windows)]
+pub(crate) fn title_digest(this: This) -> Option<[u64; crate::draw::checkpoint::PARTS]> {
+    if this.is_null() {
+        return None;
+    }
+    // SAFETY: one of our lists.
+    let state = unsafe { &(*this.cast::<List>()).state };
+    Some(state.lock().unwrap_or_else(|e| e.into_inner()).title_digest())
 }
 
 /// Whether list `this` recorded a wait for a memory value (with waits cut
@@ -547,7 +604,7 @@ pub(crate) fn detach_parts(lists: &[This]) -> Parts {
                     Detached(Box::new(Taken {
                         host: part.host,
                         _uploads: Vec::new(),
-                        _state: Default::default(),
+                        _state: part.state.unwrap_or_default(),
                     })),
                 )
             })
@@ -2801,7 +2858,7 @@ fn value_written(this: This, address: u64, value: u64) {
             // The part so far keeps its waits; nothing stands before the
             // next one but this part itself.
             let waits = std::mem::take(&mut list.gate);
-            list.earlier.push(Part { waits, host: done });
+            list.earlier.push(Part { waits, host: done, state: None });
         }
         if list.host.is_some() {
             with_state(this, |host, s| s.replay(host));

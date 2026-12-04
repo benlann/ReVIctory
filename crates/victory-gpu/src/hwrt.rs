@@ -474,9 +474,55 @@ fn align_stage(stage: &mut Vec<u8>) -> u64 {
     stage.len() as u64
 }
 
+/// `VICTORY_HWRT_MESHLET_CHECK` (on unless `0`; VIctory-SandBar d8c4d262): a
+/// decoded meshlet index buffer found in the cache
+/// ([`HwRtManager::cached_meshlet_ib`]) is used only while title memory
+/// still holds the bytes it was decoded from (their stamp, looked at once a
+/// frame), else decoded again in its place; and the stamp is part of a
+/// refit's topology, so a buffer the title wrote anew at the same address
+/// is built, not refitted from the old triangles. The cache is keyed by
+/// address and was let go only when title memory was unmapped, never when
+/// the title's own allocators gave the address to another mesh or wrote
+/// the buffer again (a recheck here: 5-8 dynamic decodes a run changed
+/// within 3 s). `=0`: as before. Counted ([`MESHLET_LOOKS`]).
+fn meshlet_check() -> bool {
+    crate::toggled!("VICTORY_HWRT_MESHLET_CHECK")
+}
+
+/// Since the start, decodes found in the cache with [`meshlet_check`]:
+/// trusted (title memory looked at earlier in the frame), found the same,
+/// found changed (decoded again).
+static MESHLET_LOOKS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+/// A 64-bit stamp of bytes, fed in pieces: the same for the same bytes
+/// however they are split. Not for an adversary; to tell whether title
+/// memory still holds what a decode read.
+fn stamp_of<'a>(pieces: impl IntoIterator<Item = &'a [u8]>) -> u64 {
+    use std::hash::Hasher;
+    let mut h = std::hash::DefaultHasher::new();
+    for p in pieces {
+        h.write(p);
+    }
+    h.finish()
+}
+
+/// The stamp ([`stamp_of`]) of the `len` bytes title memory holds now from
+/// `ib_va & !3` on, `None` if they are not all there.
+fn meshlet_stamp(ib_va: u64, len: u64) -> Option<u64> {
+    let ib = ib_va & !3;
+    if ib == 0 || len == 0 || len > MAX_TITLE_READ {
+        return None;
+    }
+    let mut bytes = vec![0u8; len as usize];
+    crate::host::read_into(ib as *const u8, &mut bytes).then(|| stamp_of([&bytes[..]]))
+}
+
 /// Decodes the title's meshlet-compressed index buffer (`IndexFormat == 53`,
 /// `DXGI_FORMAT_R16_TYPELESS`) into standard `DXGI_FORMAT_R16_UINT` indices
-/// appended into `stage`.
+/// appended into `stage`. Also gives the title memory it read, from
+/// `ib_va & !3` on (the header, meshlets and packed triangles, then the
+/// vertex indices as far as the triangles reach), and with
+/// [`meshlet_check`] its stamp (0 without).
 ///
 /// Format (verified against `XboxBvhBuilder.dll::LoadTriangles`):
 /// - `[0..4]`: `num_meshlets = w0 & 0x1FFFF`
@@ -492,7 +538,7 @@ fn decode_title_meshlet_ib(
     vertex_count: u32,
     flip_winding: bool,
     stage: &mut Vec<u8>,
-) -> Option<(u64, u32)> {
+) -> Option<(u64, u32, u64, u64)> {
     let ib = ib_va & !3;
     let req_tris = icount / 3;
     if ib == 0 || req_tris == 0 || vertex_count == 0 {
@@ -531,6 +577,13 @@ fn decode_title_meshlet_ib(
         return None;
     }
     let max_vi_u16s = (vi.len() / 2) as u64;
+    // What was read: `body` and `vi` lie end to end in title memory.
+    let source = vertex_indices_off + vi.len() as u64;
+    let stamp = if meshlet_check() {
+        stamp_of([&body[..], &vi[..]])
+    } else {
+        0
+    };
     let index = |k: u32| u16::from_le_bytes([vi[k as usize * 2], vi[k as usize * 2 + 1]]);
 
     let stage_off = align_stage(stage);
@@ -576,7 +629,7 @@ fn decode_title_meshlet_ib(
             );
         }
     }
-    Some((stage_off, tris * 3))
+    Some((stage_off, tris * 3, source, stamp))
 }
 
 /// Decodes the title's 24-24-16 quantized 3D vertex buffer (`VertexFormat == 16`,
@@ -1734,6 +1787,12 @@ struct DecodedIb {
     buffer: ID3D12Resource,
     gpu_va: u64,
     icount: u32,
+    /// The title memory decoded ([`decode_title_meshlet_ib`]) and its stamp
+    /// (0 without [`meshlet_check`]).
+    source: u64,
+    stamp: u64,
+    /// The frame title memory was last found to hold `stamp`.
+    checked_at: AtomicU64,
 }
 
 // SAFETY: D3D12 resources are free-threaded.
@@ -2688,6 +2747,10 @@ impl HwRtManager {
     /// Looks up or decodes a title meshlet index buffer (`IndexFormat == 53`)
     /// into a cached host `UPLOAD` buffer (in system RAM under `no_upload_hvv`),
     /// avoiding repeated CPU decodes on per-frame skinned BLAS updates.
+    /// With [`meshlet_check`] a decode found is used only while title memory
+    /// holds the bytes it came from, else decoded again in its place. Also
+    /// gives the stamp of the bytes decoded (0 without the check), which a
+    /// refit must find the same.
     fn cached_meshlet_ib(
         &self,
         list: &HostList,
@@ -2695,17 +2758,36 @@ impl HwRtManager {
         icount: u32,
         vertex_count: u32,
         flip_winding: bool,
-    ) -> Option<(u64, u32)> {
+    ) -> Option<(u64, u32, u64)> {
         let key = (ib_va & !3, icount, vertex_count, flip_winding);
-        {
+        let frame = crate::frame::current();
+        let found = {
             let cache = self.decoded_ibs.read().unwrap_or_else(|e| e.into_inner());
-            if let Some(entry) = cache.get(&key) {
+            cache.get(&key).cloned()
+        };
+        if let Some(entry) = found {
+            // The title writes a meshlet buffer before it records the builds
+            // that read it, not between two of a frame: one look a frame.
+            let still = if !meshlet_check() {
+                true
+            } else if entry.checked_at.load(Ordering::Relaxed) == frame {
+                MESHLET_LOOKS[0].fetch_add(1, Ordering::Relaxed);
+                true
+            } else if meshlet_stamp(ib_va, entry.source) == Some(entry.stamp) {
+                entry.checked_at.store(frame, Ordering::Relaxed);
+                MESHLET_LOOKS[1].fetch_add(1, Ordering::Relaxed);
+                true
+            } else {
+                MESHLET_LOOKS[2].fetch_add(1, Ordering::Relaxed);
+                false
+            };
+            if still {
                 list.keep(&entry.buffer);
-                return Some((entry.gpu_va, entry.icount));
+                return Some((entry.gpu_va, entry.icount, entry.stamp));
             }
         }
         let mut bytes = Vec::new();
-        let (_, decoded_icount) =
+        let (_, decoded_icount, source, stamp) =
             decode_title_meshlet_ib(ib_va, icount, vertex_count, flip_winding, &mut bytes)?;
         STATS[15].fetch_add(bytes.len() as u64, Ordering::Relaxed);
         let width = (bytes.len() as u64).max(256).next_multiple_of(256);
@@ -2744,11 +2826,15 @@ impl HwRtManager {
                 buffer,
                 gpu_va,
                 icount: decoded_icount,
+                source,
+                stamp,
+                checked_at: AtomicU64::new(frame),
             })
         };
         list.keep(&entry.buffer);
-        let ret = (entry.gpu_va, entry.icount);
+        let ret = (entry.gpu_va, entry.icount, entry.stamp);
         let mut cache = self.decoded_ibs.write().unwrap_or_else(|e| e.into_inner());
+        // (In place of a decode of bytes title memory no longer holds.)
         cache.insert(key, entry);
         STATS[9].fetch_add(1, Ordering::Relaxed);
         Some(ret)
@@ -3323,7 +3409,7 @@ impl HwRtManager {
                 match *g {
                     OwnedGeometry::Triangles { flags: gflags, index_buffer, .. } => {
                         match self.prepare_triangles(list, &list4, bound, b, g, &mut stage, &mut work, was_update_req) {
-                            Some((desc, staged)) => {
+                            Some((desc, staged, content)) => {
                                 for (bit, kind) in [(1u8, 1u8), (2, 2), (4, 3)] {
                                     if staged & bit != 0 {
                                         patches.push((gi, kind));
@@ -3332,7 +3418,10 @@ impl HwRtManager {
                                 // SAFETY: a `TRIANGLES` descriptor of ours.
                                 let indexed = unsafe { desc.Anonymous.Triangles.IndexCount } != 0;
                                 host_geoms.push(desc);
-                                topology.push(if indexed { index_buffer } else { 0 });
+                                // A meshlet buffer the title wrote anew at
+                                // the same address is another topology:
+                                // built again, not refitted ([`meshlet_check`]).
+                                topology.push(if indexed { index_buffer ^ content } else { 0 });
                             }
                             None => {
                                 host_geoms.push(self.inactive_geometry(true, gflags));
@@ -3425,7 +3514,7 @@ impl HwRtManager {
         stage: &mut Vec<u8>,
         work: &mut Work,
         was_update_req: bool,
-    ) -> Option<(D3D12_RAYTRACING_GEOMETRY_DESC, u8)> {
+    ) -> Option<(D3D12_RAYTRACING_GEOMETRY_DESC, u8, u64)> {
         let OwnedGeometry::Triangles {
             flags: gflags,
             transform3x4,
@@ -3445,6 +3534,10 @@ impl HwRtManager {
             return None;
         }
         let mut staged = 0u8;
+        // Of a meshlet index buffer, the stamp of the bytes decoded
+        // ([`meshlet_check`]; 0 otherwise): part of the topology a refit
+        // must find the same.
+        let mut content = 0u64;
         // Bit 15 of StrideInBytes is title's winding-flip flag
         // for meshlet index buffers (`LoadTriangles`: `s14 >> 15`).
         let flip_winding = (vertex_stride & 0x8000) != 0;
@@ -3529,11 +3622,16 @@ impl HwRtManager {
                 // Dynamic/skinned BLASes rebuild every frame with the same
                 // immutable meshlet IB: cache the decoded buffer once.
                 self.cached_meshlet_ib(list, index_buffer, index_count, vertex_count, flip_winding)
+                    .map(|(ib, n, stamp)| {
+                        content = stamp;
+                        (ib, n)
+                    })
             } else {
                 // Static rehydrated BLASes are built once: pack into the
                 // shared batch upload chunk without allocating per-mesh buffers.
                 decode_title_meshlet_ib(index_buffer, index_count, vertex_count, flip_winding, stage).map(
-                    |(off, n)| {
+                    |(off, n, _, stamp)| {
+                        content = stamp;
                         STATS[9].fetch_add(1, Ordering::Relaxed);
                         STATS[15].fetch_add(u64::from(n) * 2, Ordering::Relaxed);
                         staged |= 2;
@@ -3727,6 +3825,7 @@ impl HwRtManager {
                 },
             },
             staged,
+            content,
         ))
     }
 
@@ -4035,6 +4134,12 @@ impl HwRtManager {
                     tlas_misses = STATS[7].load(Ordering::Relaxed),
                     q24_vbs = STATS[8].load(Ordering::Relaxed),
                     meshlet_ibs = STATS[9].load(Ordering::Relaxed),
+                    meshlet_trusted_same_changed = format_args!(
+                        "{}/{}/{}",
+                        MESHLET_LOOKS[0].load(Ordering::Relaxed),
+                        MESHLET_LOOKS[1].load(Ordering::Relaxed),
+                        MESHLET_LOOKS[2].load(Ordering::Relaxed)
+                    ),
                     tx_missing_identity_inactive = format_args!(
                         "{}/{}",
                         TX_MISSING[0].load(Ordering::Relaxed),
@@ -4686,6 +4791,26 @@ mod tests {
     /// vertex count, degenerates; the winding flag swaps the first and last
     /// index; a header that is not one asks for more than is there.
     #[test]
+    fn a_meshlet_stamp_is_that_of_the_bytes_however_split() {
+        // A decode stamps its two reads, the cache's look one read of the
+        // same memory: the stamps must agree, and differ for one byte.
+        let bytes: Vec<u8> = (0..1000u32).map(|i| (i * 7 + 3) as u8).collect();
+        let whole = super::stamp_of([&bytes[..]]);
+        for at in [0, 1, 7, 8, 13, 64, 999, 1000] {
+            assert_eq!(
+                super::stamp_of([&bytes[..at], &bytes[at..]]),
+                whole,
+                "split at {at}"
+            );
+        }
+        let mut other = bytes.clone();
+        other[500] ^= 1;
+        assert_ne!(super::stamp_of([&other[..]]), whole);
+        let at = bytes.as_ptr() as u64;
+        assert_eq!(super::meshlet_stamp(at, 1000), Some(whole));
+    }
+
+    #[test]
     fn meshlet_index_buffers_decode_by_their_meshlets() {
         let tri = |m: u32, l: [u32; 3]| l[0] | (l[1] << 7) | (l[2] << 14) | (m << 21);
         let mut words: Vec<u32> = vec![3 | (0x5 << 17), 5, 0];
@@ -4700,7 +4825,7 @@ mod tests {
         let ib = words.as_ptr() as u64;
         let decode = |icount: u32, flip: bool| {
             let mut stage = vec![0xAA; 3];
-            let (at, n) = super::decode_title_meshlet_ib(ib, icount, 8, flip, &mut stage).expect("decoded");
+            let (at, n, ..) = super::decode_title_meshlet_ib(ib, icount, 8, flip, &mut stage).expect("decoded");
             let got: Vec<u16> = stage[at as usize..].chunks(2).map(|b| u16::from_le_bytes([b[0], b[1]])).collect();
             assert_eq!((at, got.len()), (16, n as usize));
             got

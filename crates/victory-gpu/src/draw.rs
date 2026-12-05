@@ -408,6 +408,244 @@ mod clamp_tests {
     }
 }
 
+/// Which in-place indirect executions are clamped alone, outside any batch
+/// (`VICTORY_IN_PLACE_ALONE`): off (`none` / `0` / unset) by default until
+/// verified in visual A/B; `shadow` clamps only the title's ray-traced shadow
+/// and trace dispatches alone; `dispatch` clamps every in-place dispatch alone;
+/// `all` clamps every in-place indirect draw/dispatch alone.
+///
+/// A batch's clamp is recorded where the batch opens, before the commands
+/// between it and the execution that reads the record. An in-place argument
+/// buffer is backed by title memory: a culling or sun-shadow pass recorded
+/// between the batch open and the dispatch can write the record the dispatch
+/// should read, leaving the batched scratch with a stale or empty record on
+/// triple-buffered argument buffers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum InPlaceAlone {
+    None,
+    Shadow,
+    Dispatch,
+    All,
+}
+
+/// Parses `VICTORY_IN_PLACE_ALONE` (trimmed, case-insensitive). Defaults to
+/// [`InPlaceAlone::None`] (opt-in) when unset, empty, `0`, `none`, `off`, or
+/// unrecognized.
+fn in_place_alone_mode(setting: Option<&str>) -> InPlaceAlone {
+    match setting.map(str::trim).map(str::to_ascii_lowercase).as_deref() {
+        Some("shadow") => InPlaceAlone::Shadow,
+        Some("dispatch") => InPlaceAlone::Dispatch,
+        Some("all") => InPlaceAlone::All,
+        _ => InPlaceAlone::None,
+    }
+}
+
+/// Cached `VICTORY_IN_PLACE_ALONE` mode for this process.
+fn in_place_alone() -> InPlaceAlone {
+    static MODE: std::sync::OnceLock<InPlaceAlone> = std::sync::OnceLock::new();
+    *MODE.get_or_init(|| {
+        let set = std::env::var("VICTORY_IN_PLACE_ALONE").ok();
+        let mode = in_place_alone_mode(set.as_deref());
+        if mode != InPlaceAlone::None {
+            let label = match mode {
+                InPlaceAlone::None => "none",
+                InPlaceAlone::Shadow => "shadow",
+                InPlaceAlone::Dispatch => "dispatch",
+                InPlaceAlone::All => "all",
+            };
+            tracing::info!(
+                mode = label,
+                "in-place indirect executions clamped alone (VICTORY_IN_PLACE_ALONE)"
+            );
+        }
+        mode
+    })
+}
+
+/// The shaders of the title's ray-traced shadow and trace passes (1.0.2.1),
+/// by the first 16 hex digits of their hashes. They are the in-place
+/// dispatches whose records a later pass writes before a batch clamp runs.
+const RT_TRACE_SHADERS: [&str; 5] = [
+    "0873f80dd84a3c5c",
+    "e8c962358d862e3f",
+    "afeea48bbb9913ad",
+    "a1b20bc47e3c9597",
+    "17829ac71aab4e8d",
+];
+
+/// Whether an indirect execution of `kind` (PC kind 2 is a compute dispatch)
+/// with `in_place` arguments and compute shader `hash` is clamped alone under
+/// `mode`.
+fn in_place_alone_for(mode: InPlaceAlone, kind: u32, in_place: bool, hash: Option<&str>) -> bool {
+    if !in_place {
+        return false;
+    }
+    match mode {
+        InPlaceAlone::None => false,
+        InPlaceAlone::Shadow => kind == 2 && hash.is_some_and(|h| RT_TRACE_SHADERS.contains(&h)),
+        InPlaceAlone::Dispatch => kind == 2,
+        InPlaceAlone::All => true,
+    }
+}
+
+/// Routing outcome for [`resolve_in_place_alone`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum IndirectRoute {
+    /// Bypass direct execution, batching, and windowing; clear open batch and
+    /// window state so single-record `bound_split` runs right before execution.
+    Alone,
+    /// Follow the normal direct / batch / window routing.
+    Normal,
+}
+
+/// Applies the `VICTORY_IN_PLACE_ALONE` rule to the open `batch` and `window`
+/// slots, returning whether the call must be clamped alone.
+fn resolve_in_place_alone<B, W>(
+    mode: InPlaceAlone,
+    kind: u32,
+    in_place: bool,
+    hash: Option<&str>,
+    batch: &mut Option<B>,
+    window: &mut Option<W>,
+) -> IndirectRoute {
+    if mode != InPlaceAlone::None && in_place_alone_for(mode, kind, in_place, hash) {
+        *batch = None;
+        *window = None;
+        IndirectRoute::Alone
+    } else {
+        IndirectRoute::Normal
+    }
+}
+
+/// Targeted in-place indirect executions clamped alone (`VICTORY_IN_PLACE_ALONE`)
+/// since startup (zero hot-path overhead when off).
+static IN_PLACE_ALONE_COUNT: AtomicU64 = AtomicU64::new(0);
+
+#[cfg(test)]
+mod in_place_alone_tests {
+    use super::{
+        InPlaceAlone, IndirectRoute, RT_TRACE_SHADERS, in_place_alone_for, in_place_alone_mode,
+        resolve_in_place_alone,
+    };
+
+    #[test]
+    fn in_place_alone_mode_parses_settings_with_off_default() {
+        assert_eq!(in_place_alone_mode(None), InPlaceAlone::None);
+        assert_eq!(in_place_alone_mode(Some("")), InPlaceAlone::None);
+        assert_eq!(in_place_alone_mode(Some("   ")), InPlaceAlone::None);
+        assert_eq!(in_place_alone_mode(Some("0")), InPlaceAlone::None);
+        assert_eq!(in_place_alone_mode(Some("off")), InPlaceAlone::None);
+        assert_eq!(in_place_alone_mode(Some("none")), InPlaceAlone::None);
+        assert_eq!(in_place_alone_mode(Some("NONE")), InPlaceAlone::None);
+        assert_eq!(in_place_alone_mode(Some("shadow")), InPlaceAlone::Shadow);
+        assert_eq!(in_place_alone_mode(Some("SHADOW")), InPlaceAlone::Shadow);
+        assert_eq!(in_place_alone_mode(Some("  Shadow  ")), InPlaceAlone::Shadow);
+        assert_eq!(in_place_alone_mode(Some("dispatch")), InPlaceAlone::Dispatch);
+        assert_eq!(in_place_alone_mode(Some("DISPATCH")), InPlaceAlone::Dispatch);
+        assert_eq!(in_place_alone_mode(Some("all")), InPlaceAlone::All);
+        assert_eq!(in_place_alone_mode(Some(" ALL ")), InPlaceAlone::All);
+        assert_eq!(in_place_alone_mode(Some("changed")), InPlaceAlone::None);
+        assert_eq!(in_place_alone_mode(Some("unknown")), InPlaceAlone::None);
+    }
+
+    #[test]
+    fn in_place_alone_shadow_matches_only_five_rt_trace_dispatches_in_place() {
+        for hash in RT_TRACE_SHADERS {
+            assert!(in_place_alone_for(InPlaceAlone::Shadow, 2, true, Some(hash)));
+            // Non-in-place host copies must stay batched.
+            assert!(!in_place_alone_for(InPlaceAlone::Shadow, 2, false, Some(hash)));
+            // Non-dispatch kinds (draw=0, indexed=1, mesh=10) must not trigger.
+            assert!(!in_place_alone_for(InPlaceAlone::Shadow, 0, true, Some(hash)));
+            assert!(!in_place_alone_for(InPlaceAlone::Shadow, 1, true, Some(hash)));
+            assert!(!in_place_alone_for(InPlaceAlone::Shadow, 10, true, Some(hash)));
+            // Default None mode never triggers even for verified hashes.
+            assert!(!in_place_alone_for(InPlaceAlone::None, 2, true, Some(hash)));
+        }
+        assert!(!in_place_alone_for(InPlaceAlone::Shadow, 2, true, Some("0000000000000000")));
+        assert!(!in_place_alone_for(InPlaceAlone::Shadow, 2, true, Some("a1b20bc47e3c9598")));
+        assert!(!in_place_alone_for(InPlaceAlone::Shadow, 2, true, None));
+    }
+
+    #[test]
+    fn in_place_alone_dispatch_and_all_modes() {
+        assert!(in_place_alone_for(InPlaceAlone::Dispatch, 2, true, None));
+        assert!(in_place_alone_for(InPlaceAlone::Dispatch, 2, true, Some("deadbeefcafebabe")));
+        assert!(!in_place_alone_for(InPlaceAlone::Dispatch, 2, false, Some("deadbeefcafebabe")));
+        assert!(!in_place_alone_for(InPlaceAlone::Dispatch, 0, true, None));
+        assert!(!in_place_alone_for(InPlaceAlone::Dispatch, 1, true, None));
+        assert!(!in_place_alone_for(InPlaceAlone::Dispatch, 10, true, None));
+
+        for kind in [0, 1, 2, 10] {
+            assert!(in_place_alone_for(InPlaceAlone::All, kind, true, None));
+            assert!(!in_place_alone_for(InPlaceAlone::All, kind, false, None));
+        }
+    }
+
+    #[test]
+    fn producer_after_batch_then_target_dispatch_clears_batch_and_avoids_stale_scratch() {
+        // Open batch + window from earlier indirect work.
+        let mut batch = Some("batched_scratch");
+        let mut window = Some("window_scratch");
+
+        // Unrelated producer dispatch runs after the batch opened: keeps batching.
+        let producer = resolve_in_place_alone(
+            InPlaceAlone::Shadow,
+            2,
+            true,
+            Some("1111111111111111"),
+            &mut batch,
+            &mut window,
+        );
+        assert_eq!(producer, IndirectRoute::Normal);
+        assert_eq!(batch, Some("batched_scratch"));
+        assert_eq!(window, Some("window_scratch"));
+
+        // Target RT shadow dispatch with in-place args: clears batch and window
+        // so stale batched scratch cannot be reused and bound_split runs alone.
+        let target = resolve_in_place_alone(
+            InPlaceAlone::Shadow,
+            2,
+            true,
+            Some("a1b20bc47e3c9597"),
+            &mut batch,
+            &mut window,
+        );
+        assert_eq!(target, IndirectRoute::Alone);
+        assert_eq!(batch, None);
+        assert_eq!(window, None);
+
+        // Same target hash backed by a host copy (not in-place) keeps batching.
+        let mut host_batch = Some("host_scratch");
+        let mut host_window = Some("host_window");
+        let host_copy = resolve_in_place_alone(
+            InPlaceAlone::Shadow,
+            2,
+            false,
+            Some("a1b20bc47e3c9597"),
+            &mut host_batch,
+            &mut host_window,
+        );
+        assert_eq!(host_copy, IndirectRoute::Normal);
+        assert_eq!(host_batch, Some("host_scratch"));
+        assert_eq!(host_window, Some("host_window"));
+
+        // Default off mode leaves batching untouched even for targeted hashes.
+        let mut off_batch = Some("off_scratch");
+        let mut off_window = Some("off_window");
+        let off = resolve_in_place_alone(
+            InPlaceAlone::None,
+            2,
+            true,
+            Some("a1b20bc47e3c9597"),
+            &mut off_batch,
+            &mut off_window,
+        );
+        assert_eq!(off, IndirectRoute::Normal);
+        assert_eq!(off_batch, Some("off_scratch"));
+        assert_eq!(off_window, Some("off_window"));
+    }
+}
+
 /// Indirect executions of one record are clamped in batches
 /// (`crate::indirect::batch`, stage 2: a dispatch does not end the batch
 /// before the title waits for it via a barrier/pipeline sync or draws).
@@ -6981,10 +7219,36 @@ impl State {
                 );
             });
         }
+        // Opt-in targeted in-place indirect unclamping (`VICTORY_IN_PLACE_ALONE`):
+        // off by default (`InPlaceAlone::None`) with zero hot-path overhead.
+        // When triggered, clears open batch/window state and skips direct bypass,
+        // batching, and windowing so single-record `bound_split` runs immediately
+        // before `ExecuteIndirect` with fresh arguments and its barrier.
+        let alone_mode = in_place_alone();
+        let alone = alone_mode != InPlaceAlone::None
+            && resolve_in_place_alone(
+                alone_mode,
+                kind,
+                args.in_place(),
+                p.stages.first().map(|s| s.shader.hash.as_str()),
+                &mut self.batch,
+                &mut self.window,
+            ) == IndirectRoute::Alone;
+        if alone {
+            let n = IN_PLACE_ALONE_COUNT.fetch_add(1, Ordering::Relaxed) + 1;
+            if n == 1 || n == 1 << 20 {
+                tracing::info!(
+                    times = n,
+                    "in-place indirect executions clamped alone (VICTORY_IN_PLACE_ALONE)"
+                );
+            }
+        }
         // Optional direct indirect execution (`VICTORY_INDIRECT_CLAMP=0` or `auto`
         // after startup): skips clamp compute passes and scratch UAV barriers when
         // `split == 1` and arguments are 4-byte aligned within `args`.
-        let direct = if split == 1 && indirect_clamp_skip() && arguments.is_multiple_of(4) && args.left(arguments) >= len {
+        // Bypassed when `alone` is active so opt-in `VICTORY_IN_PLACE_ALONE` always
+        // runs the targeted single-record `bound_split` clamp right before execution.
+        let direct = if !alone && split == 1 && indirect_clamp_skip() && arguments.is_multiple_of(4) && args.left(arguments) >= len {
             args.refresh(list, arguments, len);
             if let Some((s, at)) = &counter {
                 s.refresh(list, *at, 4);
@@ -6998,7 +7262,7 @@ impl State {
             None
         };
         // One record without a count: clamped in a batch.
-        let batch = if direct.is_none() && split == 1 && max == 1 && count.is_none() {
+        let batch = if !alone && direct.is_none() && split == 1 && max == 1 && count.is_none() {
             args.refresh(list, arguments, len);
             self.batched(list, &args, arguments, kind)
         } else {
@@ -7014,7 +7278,8 @@ impl State {
         // buffer. Anything else ends the window: it uses the scratch buffer
         // or may write the arguments.
         let offset = args.offset(arguments);
-        let windowed = direct.is_none()
+        let windowed = !alone
+            && direct.is_none()
             && windows()
             && split == 1
             && kind != DISPATCH

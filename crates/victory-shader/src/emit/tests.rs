@@ -139,6 +139,16 @@ mod tests {
         assert_eq!(parse_shader_opt(Some("0x1")), 1);
         assert_eq!(parse_shader_opt(Some("127")), 127);
         assert_eq!(parse_shader_opt(Some("191")), usual | super::bitcode::opt::DOM_LOADS);
+        // `INST_COMBINE` (1024) is opt-in and not part of the defaults.
+        assert_eq!(usual & super::bitcode::opt::INST_COMBINE, 0);
+        assert_eq!(
+            parse_shader_opt(Some("1024")),
+            super::bitcode::opt::INST_COMBINE
+        );
+        assert_eq!(
+            parse_shader_opt(Some("1087")),
+            usual | super::bitcode::opt::INST_COMBINE
+        );
         assert_eq!(parse_shader_opt(Some("0xffffffff")), all);
         assert_eq!(parse_shader_opt(Some("on")), usual);
     }

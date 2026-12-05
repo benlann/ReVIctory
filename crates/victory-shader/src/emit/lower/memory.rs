@@ -2555,6 +2555,13 @@ impl<'a> Lower<'a> {
             139,
             &[h, byte, iu, mask, align],
         );
+        // The host's per-view tables (`SLOT_STRIDES`, `VIEW_SIZES`) are
+        // immutable for the whole shader invocation, so stores and barriers
+        // cannot invalidate these reads for CSE (adapted from GPL-3.0
+        // `Androtim/MiniVI` `20be1548`).
+        if let V::Inst(id) = r {
+            self.s.m.pure_reads.insert(id);
+        }
         let f = self.s.m.extract(c, r, 0);
         let v = self.as_int(f);
         if table == 0 {

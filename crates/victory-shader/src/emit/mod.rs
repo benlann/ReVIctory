@@ -348,7 +348,13 @@ fn store_floor_given() {
 ///   64 the dwords of one console load read by one call for every four
 ///   (not on unless asked: `127` is every pass with it),
 ///   128 reuse identical raw SRV loads across dominated blocks within an
-///   unbroken memory region (`191` adds it to the defaults).
+///   unbroken memory region (`191` adds it to the defaults),
+///   1024 instruction combining beyond the established constants and
+///   identities (depth-4 known-bits folding, `dx.op.binary.i32` and
+///   `dx.op.unaryBits.i32` folds, float `Select`/`PHI` web promotion, and
+///   dead-instruction clean-up inside the join rounds; adapted from
+///   GPL-3.0 `Androtim/MiniVI` `20be1548`). Not on unless asked: `1087`
+///   is every pass with it.
 ///
 /// Part of the translation: the shader cache keys on it (`victory-gpu`'s
 /// does).

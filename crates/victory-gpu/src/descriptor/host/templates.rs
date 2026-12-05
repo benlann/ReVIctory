@@ -227,6 +227,18 @@ impl ListViews {
         self.made.clear();
     }
 
+    /// Empties the cache, keeping the map's room (the same fix as
+    /// [`MirrorCache::begin_anew`]). What the views keep is let go later, off
+    /// this thread.
+    pub(super) fn begin_anew(&mut self) {
+        if self.made.is_empty() {
+            return;
+        }
+        let mut old = Vec::with_capacity(self.made.len());
+        old.extend(self.made.drain().map(|(_, entry)| entry));
+        crate::host::later(move || drop(old));
+    }
+
     pub(super) fn new() -> Option<ListViews> {
         let host = host()?;
         // SAFETY: plain object creation.
@@ -500,6 +512,21 @@ impl MirrorCache {
         }
     }
 
+    /// Empties the cache, keeping the map's room. Taking the map left it with
+    /// none, and refilling it to 32,768 views grew it a dozen times over,
+    /// rehashing each time on the translating thread (`reserve_rehash`, with
+    /// the page faults of its fresh tables: 1.4% of the process, all of it on
+    /// the lists' critical path, in a CPU profile of open-world play). What
+    /// the views keep is still let go later, off this thread.
+    pub(super) fn begin_anew(&mut self) {
+        if self.made.is_empty() {
+            return;
+        }
+        let mut old = Vec::with_capacity(self.made.len());
+        old.extend(self.made.drain().map(|(_, entry)| entry));
+        crate::host::later(move || drop(old));
+    }
+
     pub(super) fn slot(&self, i: u32) -> D3D12_CPU_DESCRIPTOR_HANDLE {
         let _ = &self.heap;
         D3D12_CPU_DESCRIPTOR_HANDLE { ptr: self.start + i as usize * self.step }
@@ -618,10 +645,7 @@ pub(super) fn made_view_with(
         if cache.round != round {
             cache.round = round;
             cache.begun = crate::frame::current();
-            let old = std::mem::take(&mut cache.made);
-            if !old.is_empty() {
-                crate::host::later(move || drop(old));
-            }
+            cache.begin_anew();
         }
         if let Some((place, twinned, made_at, kept, _, _)) = cache.made.get(&key)
             && *made_at == stamp
@@ -638,11 +662,8 @@ pub(super) fn made_view_with(
         // thread of things let go later).
         let frame = crate::frame::current();
         if 2 * cache.made.len() as u32 + 2 > MirrorCache::SLOTS || frame >= cache.begun + MirrorCache::FRAMES {
-            let old = std::mem::take(&mut cache.made);
             cache.begun = frame;
-            if !old.is_empty() {
-                crate::host::later(move || drop(old));
-            }
+            cache.begin_anew();
         }
         let place = cache.made.get(&key).map_or(2 * cache.made.len() as u32, |e| e.0);
         let Some(kept) = with_own_twin(cache.slot(place + 1), || make_twinned(view, cache.slot(place), Some(cache.slot(place + 1)))) else {

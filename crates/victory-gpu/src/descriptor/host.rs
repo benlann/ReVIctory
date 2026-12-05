@@ -5678,8 +5678,7 @@ impl HostHeap {
                     // Flush any buffered copies referencing old slots before
                     // overwriting `views.heap` from slot 0.
                     pending.flush();
-                    let made = std::mem::take(&mut views.made);
-                    crate::host::later(move || drop(made));
+                    views.begin_anew();
                     at = 0;
                 }
                 let twin = twinned(&view);
@@ -6652,10 +6651,7 @@ impl HostHeap {
             {
                 c.round = round;
                 c.begun = crate::frame::current();
-                let old = std::mem::take(&mut c.made);
-                if !old.is_empty() {
-                    crate::host::later(move || drop(old));
-                }
+                c.begin_anew();
             }
             false
         })
@@ -6690,18 +6686,12 @@ impl HostHeap {
             if cache.round != round {
                 cache.round = round;
                 cache.begun = crate::frame::current();
-                let old = std::mem::take(&mut cache.made);
-                if !old.is_empty() {
-                    crate::host::later(move || drop(old));
-                }
+                cache.begin_anew();
             }
             let frame = crate::frame::current();
             if 2 * cache.made.len() as u32 + 2 > MirrorCache::SLOTS || frame >= cache.begun + MirrorCache::FRAMES {
-                let old = std::mem::take(&mut cache.made);
                 cache.begun = frame;
-                if !old.is_empty() {
-                    crate::host::later(move || drop(old));
-                }
+                cache.begin_anew();
             }
             let place = cache.made.get(&key).map_or(2 * cache.made.len() as u32, |e| e.0);
             let Some(kept) = with_own_twin(cache.slot(place + 1), || {

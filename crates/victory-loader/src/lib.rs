@@ -45,6 +45,7 @@ pub mod pad_effects;
 pub mod prepare;
 pub mod postfx;
 pub(crate) mod publish;
+pub mod range_allocator;
 pub mod resolution;
 pub mod resolve;
 pub mod rt_preset;

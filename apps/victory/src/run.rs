@@ -416,6 +416,9 @@ pub fn run(
             victory_loader::watchdog::apply_asked(image.base(), size, &hash);
             // Series X with Series S's streaming heap (`VICTORY_TILE_HEAP_MB`).
             victory_loader::memory_budget::apply_asked(image.base(), size);
+            // The title's 16-bit range allocator: hold its lock across the
+            // slot check and refuse the -1 sentinel (`VICTORY_RANGE_ALLOCATOR_FIX`).
+            victory_loader::range_allocator::apply_asked(image.base(), size, &hash);
         }
     }
     // Surgical recompilation (VICTORY_RECOMP=1, or VICTORY_RECOMP_TABLES /

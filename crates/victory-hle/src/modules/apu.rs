@@ -1,9 +1,15 @@
-//! The console's audio decoder (`xapu.dll`): Opus packets in, float PCM out.
+//! The console's audio decoder (`xapu.dll`): Opus packets (or the title's
+//! float PCM) in, float PCM out, at the pitch the title asks for.
 //!
-//! A title connects once for one kind of processing, gets a block of memory
-//! for its packets and output, and then queues per-stream commands
-//! (activate, process, reset, deactivate) and dequeues one result per
-//! command; the order of results is the order of commands.
+//! A title connects once for one kind of processing - plain decoding, Opus
+//! decoded and sample-rate converted, or float PCM converted (`DECODE_OPUS`,
+//! `DECODE_CONVERT_OPUS`, `CONVERT_PCM`) - gets a block of memory for its
+//! packets and output, and then queues per-stream commands (activate,
+//! process, reset, deactivate) and dequeues one result per command; the
+//! order of results is the order of commands. Converting kinds keep a
+//! converter per stream: a whole output of the connection's size comes out
+//! once it has converted that many frames (all there is, with `Flush`); the
+//! voice/phone-call path of the title connects for `DECODE_CONVERT_OPUS`.
 //!
 //! Like the console's decoder, which works beside the title's CPU, commands
 //! run on our own decoder threads (`VICTORY_APU_ASYNC`, on unless `0`;
@@ -41,8 +47,11 @@ const INVALID_STREAM: HRESULT = 0x8AC8_1003_u32 as i32;
 const ALREADY_ACTIVE: HRESULT = 0x8AC8_1005_u32 as i32;
 const BAD_PACKET: HRESULT = 0x8AC8_1008_u32 as i32;
 
-/// Processing kinds; only plain decoding is implemented.
+/// Processing kinds (`XApuProcessType`): plain Opus decode, Opus decoded then
+/// converted, and the title's float PCM converted.
 const DECODE_OPUS: u32 = 1;
+const DECODE_CONVERT_OPUS: u32 = 2;
+const CONVERT_PCM: u32 = 3;
 
 const ACTIVATE: u32 = 1;
 const DEACTIVATE: u32 = 2;
@@ -52,9 +61,19 @@ const RESET: u32 = 5;
 
 /// Command option: signal the connection's event when the result is ready.
 const SIGNAL: u32 = 1;
+/// Command option: give out what a converting stream has converted so far.
+const FLUSH: u32 = 2;
+/// Command option of a reset: the decoder state only, not the converter.
+const RESET_DECODER: u32 = 4;
 /// Connect options.
+const DEINTERLEAVED_INPUT: u32 = 2;
 const DEINTERLEAVED_OUTPUT: u32 = 4;
 const RESULT_EVENT: u32 = 8;
+
+/// `XApuState` bits of a converting stream's result.
+const OUTPUT_READY: u32 = 1;
+const NEED_MORE_INPUT: u32 = 2;
+const MORE_OUTPUT_AVAILABLE: u32 = 4;
 
 /// The longest Opus packet duration at 48 kHz (120 ms).
 const MAX_FRAMES: usize = 5760;
@@ -136,6 +155,10 @@ pub struct Connection {
     layout: Layout,
     options: u32,
     per_stream: u32,
+    /// The processing kind (`DECODE_OPUS`, `DECODE_CONVERT_OPUS`, `CONVERT_PCM`).
+    process: u32,
+    /// Frames of each converted output (converting kinds).
+    chunk: u32,
     /// Decode on our threads ([`asynchronous`]), else when queued.
     asynchronous: bool,
     shared: Arc<Shared>,
@@ -146,9 +169,9 @@ pub struct Connection {
 struct Shared {
     /// The result event (a `HANDLE`), 0 for none.
     event: usize,
-    /// One decoder per stream; a stream's commands run on one thread in
-    /// order, so its lock is never waited for.
-    decoders: Vec<Mutex<Option<OpusDecoder>>>,
+    /// One stream per connection slot; a stream's commands run on one thread
+    /// in order, so its lock is never waited for.
+    streams: Vec<Mutex<Option<Stream>>>,
     /// Commands queued and not yet run.
     in_flight: AtomicU32,
 }
@@ -179,9 +202,9 @@ fn lock(c: &Connection) -> std::sync::MutexGuard<'_, State> {
 
 /// A command as a decoder thread runs it.
 enum Command {
-    Activate { channels: u32 },
+    Activate { channels: u32, start_pitch: f32 },
     Deactivate,
-    Reset,
+    Reset { decoder_only: bool },
     Notify,
     Process(Process),
 }
@@ -189,6 +212,8 @@ enum Command {
 struct Job {
     shared: Arc<Shared>,
     options: u32,
+    kind: u32,
+    chunk: u32,
     stream: usize,
     signal: bool,
     command: Command,
@@ -260,6 +285,8 @@ fn run(job: Job) {
     let Job {
         shared,
         options,
+        kind,
+        chunk,
         stream,
         signal,
         command,
@@ -267,35 +294,40 @@ fn run(job: Job) {
     } = job;
     let mut result = *slot.result.lock().unwrap_or_else(|e| e.into_inner());
     {
-        let mut decoder = shared.decoders[stream]
+        let mut state = shared.streams[stream]
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         match command {
-            Command::Activate { channels } => {
-                tracing::debug!(stream, channels, "Opus stream activated");
-                result.error = if decoder.is_some() {
+            Command::Activate {
+                channels,
+                start_pitch,
+            } => {
+                result.error = if state.is_some() {
                     ALREADY_ACTIVE
-                } else if !(1..=2).contains(&channels) {
-                    E_INVALIDARG
                 } else {
-                    match OpusDecoder::new(48_000, channels as usize) {
-                        Ok(d) => {
-                            *decoder = Some(d);
+                    match Stream::new(kind, channels, start_pitch) {
+                        Some(s) => {
+                            tracing::debug!(stream, channels, "audio stream activated");
+                            *state = Some(s);
                             S_OK
                         }
-                        Err(_) => E_INVALIDARG,
+                        None => E_INVALIDARG,
                     }
                 };
             }
-            Command::Deactivate => *decoder = None,
-            Command::Reset => {
-                if let Some(d) = decoder.as_mut() {
-                    let _ = d.reset_state();
+            Command::Deactivate => *state = None,
+            Command::Reset { decoder_only } => {
+                if let Some(s) = state.as_mut() {
+                    s.reset(decoder_only);
                 }
             }
             Command::Notify => {}
-            Command::Process(command) => match decoder.as_mut() {
-                Some(d) => process(d, options, &command, &mut result),
+            Command::Process(command) => match state.as_mut() {
+                Some(s) if kind == DECODE_OPUS => match s.decoder.as_mut() {
+                    Some(d) => process(d, options, &command, &mut result),
+                    None => result.error = INVALID_STREAM,
+                },
+                Some(s) => s.convert(options, chunk, &command, &mut result),
                 None => result.error = INVALID_STREAM,
             },
         }
@@ -325,17 +357,16 @@ pub extern "system" fn XApuConnect(
     {
         return E_INVALIDARG;
     }
-    if input.process != DECODE_OPUS {
-        // shortcut: rate conversion (decode-convert, PCM convert) is not
-        // implemented; add a resampler if a title connects for it.
-        tracing::warn!(
-            process = input.process,
-            "audio decoder: processing kind not implemented"
-        );
-        return E_NOTIMPL;
-    }
-    if input.frames_per_output != 0 {
-        return E_INVALIDARG;
+    // `XApuProcessType` and the frames of each converted output (none for
+    // plain decoding, one of the hardware's output sizes for converting).
+    match (input.process, input.frames_per_output) {
+        (DECODE_OPUS, 0) => {}
+        (DECODE_CONVERT_OPUS | CONVERT_PCM, 256 | 480 | 512 | 960 | 1024) => {}
+        (DECODE_OPUS | DECODE_CONVERT_OPUS | CONVERT_PCM, _) => return E_INVALIDARG,
+        (process, _) => {
+            tracing::warn!(process, "audio decoder: processing kind not implemented");
+            return E_NOTIMPL;
+        }
     }
     let Ok(layout) = Layout::from_size_align(input.memory as usize, 16) else {
         return E_INVALIDARG;
@@ -360,6 +391,8 @@ pub extern "system" fn XApuConnect(
     let streams = input.streams as usize;
     tracing::info!(
         streams,
+        process = input.process,
+        chunk = input.frames_per_output,
         memory = input.memory,
         options = input.options,
         "audio decoder connected"
@@ -369,10 +402,12 @@ pub extern "system" fn XApuConnect(
         layout,
         options: input.options,
         per_stream: input.commands_per_stream,
+        process: input.process,
+        chunk: input.frames_per_output,
         asynchronous: asynchronous(),
         shared: Arc::new(Shared {
             event: event as usize,
-            decoders: (0..streams).map(|_| Mutex::new(None)).collect(),
+            streams: (0..streams).map(|_| Mutex::new(None)).collect(),
             in_flight: AtomicU32::new(0),
         }),
         state: Mutex::new(State {
@@ -453,12 +488,18 @@ pub extern "system" fn XApuEnqueueCommand(
         input: std::ptr::null(),
     };
     let command = match id.kind {
-        ACTIVATE => Command::Activate {
+        ACTIVATE => {
             // SAFETY: an activate command is this struct.
-            channels: unsafe { command.cast::<Activate>().read_unaligned() }.channels,
-        },
+            let activate = unsafe { command.cast::<Activate>().read_unaligned() };
+            Command::Activate {
+                channels: activate.channels,
+                start_pitch: activate.start_pitch,
+            }
+        }
         DEACTIVATE => Command::Deactivate,
-        RESET => Command::Reset,
+        RESET => Command::Reset {
+            decoder_only: id.options & RESET_DECODER != 0,
+        },
         NOTIFY => Command::Notify,
         // SAFETY: a process command is this struct.
         PROCESS => Command::Process(unsafe { command.cast::<Process>().read_unaligned() }),
@@ -471,6 +512,8 @@ pub extern "system" fn XApuEnqueueCommand(
     let job = Job {
         shared: connection.shared.clone(),
         options: connection.options,
+        kind: connection.process,
+        chunk: connection.chunk,
         stream,
         signal: id.options & SIGNAL != 0,
         command,
@@ -550,6 +593,233 @@ fn process(decoder: &mut OpusDecoder, options: u32, command: &Process, result: &
     }
     result.frames = frames as u32;
     result.output_length = bytes as u32;
+}
+
+/// An active stream: its Opus decoder (decoding kinds) and its converter
+/// (converting kinds).
+struct Stream {
+    decoder: Option<OpusDecoder>,
+    converter: Option<Converter>,
+}
+
+impl Stream {
+    fn new(process: u32, channels: u32, start_pitch: f32) -> Option<Stream> {
+        if !(1..=2).contains(&channels) {
+            return None;
+        }
+        let channels = channels as usize;
+        let decoder = match process {
+            CONVERT_PCM => None,
+            _ => Some(OpusDecoder::new(48_000, channels).ok()?),
+        };
+        let converter = (process != DECODE_OPUS).then(|| Converter::new(channels, start_pitch));
+        Some(Stream { decoder, converter })
+    }
+
+    /// Back to as activated: the decoder and the converter, or with
+    /// `XApuCommandOptions::Decoder` the decoder only.
+    fn reset(&mut self, decoder_only: bool) {
+        if let Some(d) = &mut self.decoder {
+            let _ = d.reset_state();
+        }
+        if let Some(c) = &mut self.converter
+            && !decoder_only
+        {
+            c.reset();
+        }
+    }
+
+    /// One command of a converting kind: its frames (an Opus packet decoded,
+    /// from `first_frame` on and at most `frame_count`, or the title's float
+    /// PCM) go into the converter, and a whole output of converted frames
+    /// comes out once there is one (all there is, with `Flush`).
+    fn convert(&mut self, options: u32, chunk: u32, command: &Process, result: &mut ApuResult) {
+        let Some(converter) = &mut self.converter else {
+            result.error = INVALID_STREAM;
+            return;
+        };
+        let channels = converter.channels;
+        let chunk = chunk as usize;
+        let (input, input_length) = (command.input, command.input_length);
+        let (output, output_length) = (command.output, command.output_length);
+        result.input = input;
+        result.input_length = input_length;
+        result.output = output;
+        if input.is_null() || output.is_null() {
+            result.error = E_INVALIDARG;
+            return;
+        }
+        // SAFETY: the title's input in its connection memory.
+        let bytes = unsafe { std::slice::from_raw_parts(input, input_length as usize) };
+        let frames: Vec<f32> = match &mut self.decoder {
+            Some(decoder) => {
+                let mut pcm = vec![0f32; MAX_FRAMES * channels];
+                let Ok(decoded) = decoder.decode(bytes, MAX_FRAMES, &mut pcm) else {
+                    result.error = BAD_PACKET;
+                    return;
+                };
+                let first = (command.first_frame as usize).min(decoded);
+                let count = (decoded - first).min(command.frame_count as usize);
+                pcm[first * channels..(first + count) * channels].to_vec()
+            }
+            None => {
+                let samples: Vec<f32> = bytes
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .map(|b| f32::from_le_bytes(*b))
+                    .collect();
+                let count = samples.len() / channels;
+                if options & DEINTERLEAVED_INPUT != 0 && channels == 2 {
+                    (0..count)
+                        .flat_map(|i| [samples[i], samples[count + i]])
+                        .collect()
+                } else {
+                    samples[..count * channels].to_vec()
+                }
+            }
+        };
+        let unconverted_before = converter.input.len() / channels;
+        converter.input.extend_from_slice(&frames);
+        let used = converter.run(command.target_pitch, command.pitch_ramp);
+        let used_here = used.min(unconverted_before + frames.len() / channels);
+
+        let deinterleaved = options & DEINTERLEAVED_OUTPUT != 0 && channels == 2;
+        let ready = converter.output.len() / channels;
+        let flush = command.id.options & FLUSH != 0;
+        let mut give = if ready >= chunk {
+            chunk
+        } else if flush {
+            ready
+        } else {
+            0
+        };
+        // Room: a deinterleaved output has its second channel at `chunk`.
+        let room = output_length as usize / 4;
+        give = give.min(if deinterleaved {
+            room.saturating_sub(chunk).min(chunk)
+        } else {
+            room / channels
+        });
+        let out: Vec<f32> = converter.output.drain(..give * channels).collect();
+        // SAFETY: inside the title's output buffer of `output_length` bytes
+        // (checked against `room` above), written as bytes: it need not be
+        // aligned.
+        let write = |at: usize, v: f32| unsafe {
+            output
+                .add(at * 4)
+                .cast::<[u8; 4]>()
+                .write_unaligned(v.to_le_bytes())
+        };
+        for i in 0..give {
+            if deinterleaved {
+                write(i, out[2 * i]);
+                write(chunk + i, out[2 * i + 1]);
+            } else {
+                for c in 0..channels {
+                    write(i * channels + c, out[i * channels + c]);
+                }
+            }
+        }
+        let left = converter.output.len() / channels;
+        result.frames = give as u32;
+        result.output_length = match (give, deinterleaved) {
+            (0, _) => 0,
+            (_, true) => ((chunk + give) * 4) as u32,
+            _ => (give * channels * 4) as u32,
+        };
+        result.pitch = converter.pitch;
+        result.state = (u32::from(give > 0) * OUTPUT_READY)
+            | if left >= chunk {
+                MORE_OUTPUT_AVAILABLE
+            } else {
+                NEED_MORE_INPUT
+            };
+        // As u16s: converted frames kept, input frames converted by this
+        // command, an internal value, input frames kept unconverted.
+        let kept = (converter.input.len() / channels) as u64;
+        result.state_data = (left as u64).min(0xffff)
+            | ((used_here as u64).min(0xffff) << 16)
+            | (kept.min(0xffff) << 48);
+    }
+}
+
+/// The pitches the converter takes (1/8 to 8/1).
+const PITCHES: std::ops::RangeInclusive<f32> = 0.125..=8.0;
+
+/// A stream's sample-rate converter: `pitch` input frames per output frame,
+/// read between neighbouring input frames (linear), the pitch moving toward
+/// each command's target by its ramp rate per output frame.
+struct Converter {
+    channels: usize,
+    start_pitch: f32,
+    pitch: f32,
+    /// Input frames not used up yet (interleaved), and where in them the
+    /// next output frame is read.
+    input: Vec<f32>,
+    pos: f64,
+    /// Converted frames not given out yet (interleaved).
+    output: VecDeque<f32>,
+}
+
+impl Converter {
+    fn new(channels: usize, start_pitch: f32) -> Converter {
+        let start_pitch = if start_pitch.is_finite() {
+            start_pitch.clamp(*PITCHES.start(), *PITCHES.end())
+        } else {
+            1.0
+        };
+        Converter {
+            channels,
+            start_pitch,
+            pitch: start_pitch,
+            input: Vec::new(),
+            pos: 0.0,
+            output: VecDeque::new(),
+        }
+    }
+
+    fn reset(&mut self) {
+        *self = Converter::new(self.channels, self.start_pitch);
+    }
+
+    /// Converts as far as the input reaches (an output frame needs the
+    /// input frame after its position); the input frames used up.
+    // shortcut: linear interpolation, not the hardware's filter.
+    fn run(&mut self, target: f32, ramp: f32) -> usize {
+        let channels = self.channels;
+        let frames = self.input.len() / channels;
+        let target = if target.is_finite() {
+            target.clamp(*PITCHES.start(), *PITCHES.end())
+        } else {
+            self.pitch
+        };
+        let ramp = ramp.abs();
+        while (self.pos as usize) + 1 < frames {
+            let i = self.pos as usize;
+            let t = (self.pos - i as f64) as f32;
+            for c in 0..channels {
+                let (a, b) = (
+                    self.input[i * channels + c],
+                    self.input[(i + 1) * channels + c],
+                );
+                self.output.push_back(a + (b - a) * t);
+            }
+            self.pos += f64::from(self.pitch);
+            // No ramp: straight to the target.
+            self.pitch = if ramp == 0.0 {
+                target
+            } else if self.pitch < target {
+                (self.pitch + ramp).min(target)
+            } else {
+                (self.pitch - ramp).max(target)
+            };
+        }
+        let used = (self.pos as usize).min(frames);
+        self.input.drain(..used * channels);
+        self.pos -= used as f64;
+        used
+    }
 }
 
 pub extern "system" fn XApuDequeueResult(handle: *mut Connection, out: *mut ApuResult) -> HRESULT {
@@ -960,5 +1230,144 @@ mod tests {
             );
             assert_eq!(XApuDisconnect(handle), S_OK);
         }
+    }
+
+    #[test]
+    fn the_converter_follows_its_pitch() {
+        // Pitch 1: the input as it is (behind by the one frame it needs).
+        let mut c = Converter::new(1, 1.0);
+        c.input.extend((0..100).map(|i| i as f32));
+        assert_eq!(c.run(1.0, 0.0), 99);
+        assert_eq!(
+            c.output.iter().copied().collect::<Vec<_>>(),
+            (0..99).map(|i| i as f32).collect::<Vec<_>>()
+        );
+        // Pitch 2: every other frame; half as many.
+        let mut c = Converter::new(2, 2.0);
+        c.input
+            .extend((0..200).flat_map(|i| [i as f32, -(i as f32)]));
+        c.run(2.0, 0.0);
+        assert_eq!(c.output.len() / 2, 100);
+        assert_eq!((c.output[2], c.output[3]), (2.0, -2.0));
+        // Pitch 0.5: between frames, twice as many.
+        let mut c = Converter::new(1, 0.5);
+        c.input.extend([0.0, 1.0, 2.0]);
+        c.run(0.5, 0.0);
+        assert_eq!(
+            c.output.iter().copied().collect::<Vec<_>>(),
+            [0.0, 0.5, 1.0, 1.5]
+        );
+        // A ramp moves the pitch by its rate per output frame, up to the target.
+        let mut c = Converter::new(1, 1.0);
+        c.input.extend(std::iter::repeat_n(0.0, 50));
+        c.run(1.5, 0.01);
+        assert!(
+            (c.pitch - 1.4).abs() < 0.03 || c.pitch == 1.5,
+            "{}",
+            c.pitch
+        );
+        // Pitches outside 1/8 to 8 are taken to the nearest.
+        assert_eq!(Converter::new(1, 20.0).pitch, 8.0);
+    }
+
+    /// Float PCM converted at pitch 1 comes out in whole outputs of the
+    /// connection's size, and a chunk size that is not one of the hardware's
+    /// is refused.
+    #[test]
+    fn pcm_converts_in_whole_outputs() {
+        let input = ConnectInput {
+            process: CONVERT_PCM,
+            streams: 1,
+            commands_per_stream: 2,
+            memory: 0x2_0000,
+            frames_per_output: 256,
+            options: 0,
+        };
+        let mut output = ConnectOutput {
+            memory: std::ptr::null_mut(),
+            result_event: std::ptr::null_mut(),
+        };
+        let mut handle = std::ptr::null_mut();
+        assert_eq!(XApuConnect(&input, &mut output, &mut handle), S_OK);
+        let bad = ConnectInput {
+            frames_per_output: 300,
+            ..input
+        };
+        let mut bad_output = ConnectOutput {
+            memory: std::ptr::null_mut(),
+            result_event: std::ptr::null_mut(),
+        };
+        let mut bad_handle = std::ptr::null_mut();
+        assert_eq!(
+            XApuConnect(&bad, &mut bad_output, &mut bad_handle),
+            E_INVALIDARG
+        );
+
+        let base = output.memory.cast::<u8>();
+        let activate = Activate {
+            id: id(ACTIVATE, 0),
+            channels: 1,
+            init_length: 0,
+            init: std::ptr::null(),
+            start_pitch: 1.0,
+            processing_length: 0,
+            processing: std::ptr::null_mut(),
+        };
+        assert_eq!(
+            XApuEnqueueCommand(handle, (&raw const activate).cast(), std::ptr::null_mut()),
+            S_OK
+        );
+        // The activate's own result comes out first.
+        let mut activated = std::mem::MaybeUninit::<ApuResult>::zeroed();
+        assert_eq!(XApuDequeueResult(handle, activated.as_mut_ptr()), S_OK);
+        // 1024 mono float frames in, a 256-frame output buffer.
+        let samples: Vec<f32> = (0..1024).map(|i| i as f32).collect();
+        // SAFETY: both regions are inside the connection memory.
+        let out_at = unsafe { base.add(0x1_0000) };
+        // SAFETY: `samples` holds 4096 bytes, inside the connection memory.
+        unsafe {
+            std::ptr::copy_nonoverlapping(samples.as_ptr().cast::<u8>(), base, samples.len() * 4)
+        };
+        let process = Process {
+            id: id(PROCESS, 0),
+            pitch_ramp: 0.0,
+            target_pitch: 1.0,
+            first_frame: 0,
+            frame_count: 1024,
+            input_length: (samples.len() * 4) as u32,
+            input: base,
+            output_length: 256 * 4,
+            output: out_at,
+        };
+        assert_eq!(
+            XApuEnqueueCommand(handle, (&raw const process).cast(), std::ptr::null_mut()),
+            S_OK
+        );
+        let mut result = std::mem::MaybeUninit::<ApuResult>::zeroed();
+        assert_eq!(XApuDequeueResult(handle, result.as_mut_ptr()), S_OK);
+        // SAFETY: written by `XApuDequeueResult`.
+        let result = unsafe { result.assume_init() };
+        // (copied out of the packed result before comparing: no references to it)
+        let (error, frames, output_length, state) = (
+            result.error,
+            result.frames,
+            result.output_length,
+            result.state,
+        );
+        assert_eq!(error, S_OK);
+        assert_eq!(frames, 256);
+        assert_eq!(output_length, 256 * 4);
+        assert_eq!(state & OUTPUT_READY, OUTPUT_READY);
+        // SAFETY: the converter wrote 256 frames of 4 bytes into the buffer.
+        let written: Vec<f32> = unsafe {
+            std::slice::from_raw_parts(out_at, 256 * 4)
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|b| f32::from_le_bytes(*b))
+                .collect()
+        };
+        assert_eq!(&written[..4], &[0.0, 1.0, 2.0, 3.0]);
+        assert_eq!(XApuDisconnect(handle), S_OK);
     }
 }

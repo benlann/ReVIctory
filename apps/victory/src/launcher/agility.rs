@@ -47,13 +47,17 @@ pub(super) fn local_dll_installed() -> bool {
 /// prompts; empty when there is none.
 fn mismatch_note() -> String {
     match crate::agility::local() {
-        crate::agility::Local::Mismatch(found) => format!(
+        crate::agility::Local::Unusable(found) => format!(
             "The D3D12Core.dll already in that folder is {}, not {SDK_VERSION}, so D3D12 refuses it; \
              it will be replaced.\n\n",
             found.map_or_else(
                 || "of an unknown version".to_owned(),
                 |(maj, min)| format!("version {maj}.{min}"),
             ),
+        ),
+        crate::agility::Local::OtherVersion(version) => format!(
+            "The D3D12Core.dll already in that folder is Agility SDK 1.{version}, not \
+             {SDK_VERSION}; it will be replaced.\n\n"
         ),
         _ => String::new(),
     }
@@ -95,7 +99,14 @@ pub(super) fn prompt_on_startup(owner: HWND) -> bool {
         mismatch_note()
     ));
     // SAFETY: modal Win32 message box owned by our launcher window.
-    unsafe { MessageBoxW(owner, body.as_ptr(), title.as_ptr(), MB_YESNO | MB_ICONWARNING) == IDYES }
+    unsafe {
+        MessageBoxW(
+            owner,
+            body.as_ptr(),
+            title.as_ptr(),
+            MB_YESNO | MB_ICONWARNING,
+        ) == IDYES
+    }
 }
 
 /// Pre-launch gate prompt if the user skipped installation at startup and then
@@ -114,7 +125,14 @@ pub(super) fn prompt_before_launch(owner: HWND) -> PromptChoice {
         mismatch_note()
     ));
     // SAFETY: modal Win32 message box owned by our launcher window.
-    let ans = unsafe { MessageBoxW(owner, body.as_ptr(), title.as_ptr(), MB_YESNOCANCEL | MB_ICONWARNING) };
+    let ans = unsafe {
+        MessageBoxW(
+            owner,
+            body.as_ptr(),
+            title.as_ptr(),
+            MB_YESNOCANCEL | MB_ICONWARNING,
+        )
+    };
     match ans {
         IDYES => PromptChoice::Install,
         IDNO => PromptChoice::SkipAndLaunch,
@@ -133,7 +151,14 @@ pub(super) fn notify_result(owner: HWND, result: &Result<PathBuf, String>) {
                 dir.display()
             ));
             // SAFETY: modal Win32 message box owned by our launcher window.
-            unsafe { MessageBoxW(owner, body.as_ptr(), title.as_ptr(), MB_OK | MB_ICONINFORMATION) };
+            unsafe {
+                MessageBoxW(
+                    owner,
+                    body.as_ptr(),
+                    title.as_ptr(),
+                    MB_OK | MB_ICONINFORMATION,
+                )
+            };
         }
         Err(err) => {
             let title = wide("D3D12 Agility SDK Install Failed");
@@ -214,7 +239,14 @@ pub(super) fn download_and_install() -> Result<PathBuf, String> {
         // finds none of its own cmdlets; the Agility SDK script loads .NET assemblies and
         // should not depend on which shell the launcher was started from.)
         .env_remove("PSModulePath")
-        .args(["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", &script])
+        .args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-ExecutionPolicy",
+            "Bypass",
+            "-Command",
+            &script,
+        ])
         .creation_flags(CREATE_NO_WINDOW)
         .output()
         .map_err(|e| format!("Failed to start PowerShell: {e}"))?;
@@ -280,7 +312,10 @@ mod tests {
 
     #[test]
     fn ps_quote_escapes_single_quotes() {
-        assert_eq!(ps_quote(r"C:\Games\Bob's PC\D3D12"), r"'C:\Games\Bob''s PC\D3D12'");
+        assert_eq!(
+            ps_quote(r"C:\Games\Bob's PC\D3D12"),
+            r"'C:\Games\Bob''s PC\D3D12'"
+        );
         assert_eq!(ps_quote("plain"), "'plain'");
     }
 
@@ -312,7 +347,10 @@ mod tests {
         bytes[1] = b'Z';
         std::fs::write(&fake, bytes).unwrap();
         assert_eq!(crate::agility::dll_file_version(&fake), None);
-        assert_eq!(crate::agility::dll_file_version(&dir.path().join("missing.dll")), None);
+        assert_eq!(
+            crate::agility::dll_file_version(&dir.path().join("missing.dll")),
+            None
+        );
         // Real system DLL should report a valid (major, minor) tuple (e.g. 10.0 on Win10/11).
         let sys_dll = Path::new(r"C:\Windows\System32\kernel32.dll");
         if sys_dll.is_file() {

@@ -101,6 +101,10 @@
    and double-click it (no sidecar DLLs needed — AMD FidelityFX 2.4.0 and NVIDIA
    Streamline 2.14.1 are compressed inside the binary).
    - **Windows 10:** Accept the automatic Agility SDK 1.621.0 prompt if shown.
+   - **Another `D3D12\D3D12Core.dll` already there:** if it is an Agility SDK runtime of another
+     version (1.6xx/1.7xx), that version is used as it is instead of failing (the log names the
+     version asked for); `VICTORY_AGILITY=0` runs on Windows' own D3D12 runtime instead, for
+     bisecting device-removal (`0x887A0005`) problems that might be the Agility SDK runtime's.
    - **Pagefile < 32 GB:** Click the Home pagefile banner if you want the launcher to
      configure a 32 GB+ pagefile for you.
 4. **Warm the cache:** Click **WARM FIRST** on the **Play** hub (or **Translate Shaders**

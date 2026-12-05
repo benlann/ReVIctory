@@ -2170,7 +2170,10 @@ fn relaxed_format_casting() -> bool {
     use windows::Win32::Graphics::Direct3D12::*;
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
-        if std::env::var_os("VICTORY_DIRECT_ALIAS").is_some_and(|v| v == "0") {
+        // Off by default: on some drivers CreateShaderResourceView rejects the
+        // R32_UINT -> R9G9B9E5 alias (format 0x43 against resource 0x2a), which
+        // removes the device on the first frame. Opt in with VICTORY_DIRECT_ALIAS=1.
+        if !std::env::var_os("VICTORY_DIRECT_ALIAS").is_some_and(|v| v == "1") {
             return false;
         }
         let Some(host) = crate::host::host() else {

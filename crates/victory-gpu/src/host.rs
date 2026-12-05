@@ -402,6 +402,16 @@ pub(crate) fn mapped_at(device: &ID3D12Device, caller: &'static std::panic::Loca
             });
         }
         let Some(a) = aside.as_mut() else { return Ok(()) };
+        // This one recorded list is re-executed every time card memory is made.
+        // Handing the copy queue a list whose previous flight has not landed is
+        // what D3D12 rejects with "the command queue fence has not advanced"
+        // (id 553) and then removes the device for. A null event blocks until
+        // the fence reaches the value.
+        if a.value > 0 && a.fence.GetCompletedValue() < a.value {
+            // A null event waits instead of signalling; already inside this
+            // function's unsafe block.
+            a.fence.SetEventOnCompletion(a.value, windows::Win32::Foundation::HANDLE::default())?;
+        }
         a.queue.ExecuteCommandLists(&[Some(a.list.clone())]);
         a.value += 1;
         a.queue.Signal(&a.fence, a.value)?;

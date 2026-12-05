@@ -160,11 +160,37 @@ pub(crate) struct Rec {
     held: Mutex<Held>,
 }
 
+/// Whether the host device reports `D3D12_OPTIONS12::EnhancedBarriersSupported`.
+fn enhanced_barriers_supported() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let Some(host) = crate::host::host() else {
+            return false;
+        };
+        let mut o = windows::Win32::Graphics::Direct3D12::D3D12_FEATURE_DATA_D3D12_OPTIONS12::default();
+        // SAFETY: a feature structure of its size.
+        let ok = unsafe {
+            host.device.CheckFeatureSupport(
+                windows::Win32::Graphics::Direct3D12::D3D12_FEATURE_D3D12_OPTIONS12,
+                (&raw mut o).cast(),
+                std::mem::size_of::<windows::Win32::Graphics::Direct3D12::D3D12_FEATURE_DATA_D3D12_OPTIONS12>() as u32,
+            )
+        };
+        ok.is_ok() && o.EnhancedBarriersSupported.as_bool()
+    })
+}
+
 impl Rec {
     pub(crate) fn new(list: ID3D12GraphicsCommandList) -> Self {
         let list1 = windows::core::Interface::cast::<ID3D12GraphicsCommandList1>(&list).ok();
         let list6 = windows::core::Interface::cast::<ID3D12GraphicsCommandList6>(&list).ok();
-        let list7 = windows::core::Interface::cast::<ID3D12GraphicsCommandList7>(&list).ok();
+        // The QI succeeds even where the device cannot do enhanced barriers, and the
+        // first Barrier() call on it then fails (id 1343). Ask the device instead.
+        let list7 = if enhanced_barriers_supported() {
+            windows::core::Interface::cast::<ID3D12GraphicsCommandList7>(&list).ok()
+        } else {
+            None
+        };
         Self { list, list1, list6, list7, any: AtomicBool::new(false), held: Mutex::new(Held(Vec::new(), None)) }
     }
 

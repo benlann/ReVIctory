@@ -244,7 +244,7 @@ impl<'a> Lower<'a> {
         };
         let input = |v: Value| {
             p.inputs.iter().find(|i| i.1 == v).and_then(|i| match i.0 {
-                Reg::V(c @ 0..=2) => Some(c),
+                Reg::V(c @ 0..=2) => Some(c as u8),
                 _ => None,
             })
         };

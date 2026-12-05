@@ -359,6 +359,22 @@ struct Xma {
     voices: Vec<Mutex<Option<Voice>>>,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum XmaThreadPriority {
+    AboveNormal,
+    Highest,
+}
+
+impl XmaThreadPriority {
+    fn parse(value: Option<&str>) -> Option<Self> {
+        match value? {
+            value if value.eq_ignore_ascii_case("ABOVE_NORMAL") => Some(Self::AboveNormal),
+            value if value.eq_ignore_ascii_case("HIGHEST") => Some(Self::Highest),
+            _ => None,
+        }
+    }
+}
+
 impl Xma {
     const EMPTY: Xma = Xma {
         array: 0,
@@ -368,6 +384,37 @@ impl Xma {
 
 /// Written only when the context arrays are allocated or released.
 static XMA: RwLock<Xma> = RwLock::new(Xma::EMPTY);
+
+#[cfg(windows)]
+fn set_xma_thread_priority() {
+    let Ok(value) = std::env::var("VICTORY_XMA_PRIORITY") else {
+        return;
+    };
+    let Some(priority) = XmaThreadPriority::parse(Some(&value)) else {
+        return;
+    };
+    let priority = match priority {
+        XmaThreadPriority::AboveNormal => {
+            windows_sys::Win32::System::Threading::THREAD_PRIORITY_ABOVE_NORMAL
+        }
+        XmaThreadPriority::Highest => {
+            windows_sys::Win32::System::Threading::THREAD_PRIORITY_HIGHEST
+        }
+    };
+    // SAFETY: this changes the priority of the current decoder thread only.
+    let succeeded = unsafe {
+        windows_sys::Win32::System::Threading::SetThreadPriority(
+            windows_sys::Win32::System::Threading::GetCurrentThread(),
+            priority,
+        )
+    };
+    if succeeded == 0 {
+        tracing::warn!("failed to set XMA decoder thread priority");
+    }
+}
+
+#[cfg(not(windows))]
+fn set_xma_thread_priority() {}
 
 fn xma() -> RwLockReadGuard<'static, Xma> {
     XMA.read().unwrap_or_else(|e| e.into_inner())
@@ -704,6 +751,7 @@ fn wake_decoder() {
             std::thread::Builder::new()
                 .name("victory XMA decoder".into())
                 .spawn(|| {
+                    set_xma_thread_priority();
                     loop {
                         xma().pump();
                         // A 256-byte output block lasts 2.7 ms at 48 kHz mono.
@@ -965,6 +1013,21 @@ pub(crate) fn module() -> HleModule {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn xma_thread_priority_configuration() {
+        assert_eq!(XmaThreadPriority::parse(None), None);
+        assert_eq!(
+            XmaThreadPriority::parse(Some("ABOVE_NORMAL")),
+            Some(XmaThreadPriority::AboveNormal)
+        );
+        assert_eq!(
+            XmaThreadPriority::parse(Some("hIgHeSt")),
+            Some(XmaThreadPriority::Highest)
+        );
+        assert_eq!(XmaThreadPriority::parse(Some("normal")), None);
+        assert_eq!(XmaThreadPriority::parse(Some("")), None);
+    }
 
     #[test]
     fn heap_maps_every_byte_of_a_block() {

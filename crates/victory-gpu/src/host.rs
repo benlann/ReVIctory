@@ -1483,7 +1483,7 @@ fn create() -> windows::core::Result<Host> {
                  and only a newer D3D12 runtime (the Agility SDK) takes them"
             );
         }
-        Ok(Host {
+        let host = Host {
             device,
             queue,
             fence,
@@ -1507,7 +1507,17 @@ fn create() -> windows::core::Result<Host> {
             fallback_sampler: OnceLock::new(),
             timestamp_freq: OnceLock::new(),
             _amd_ext: amd_ext,
-        })
+        };
+        // Said at startup, not on the first window or submission that wants
+        // the card's memory mapped (a minute in, and only with the launcher's
+        // Extra GPU optimizations or VICTORY_SEND_BAR=1): the log is where a
+        // player sees whether the ReBAR fast path is there. Not on the
+        // software adapter, which has no GPU upload heaps: "check the BIOS"
+        // would be wrong there.
+        if !warp {
+            let _ = host.mapped_card_memory();
+        }
+        Ok(host)
     }
 }
 
@@ -10099,6 +10109,30 @@ pub(crate) use refresh::*;
 mod present;
 pub(crate) use present::*;
 
+/// The one-time startup line about [`Host::mapped_card_memory`]: what can be
+/// fast when the card's memory is mapped by the CPU, or what is off without
+/// it, and whether the line is a warning. `None` when `on` is false
+/// (`VICTORY_REBAR_WARN=0`).
+fn upload_heap_line(supported: bool, on: bool) -> Option<(&'static str, bool)> {
+    match (supported, on) {
+        (_, false) => None,
+        (true, true) => Some((
+            "the card's memory is mapped by the CPU (GPU upload heaps: Resizable BAR on): ReBAR \
+             mapped windows (VICTORY_WINDOWS_BAR_MB) and submission uploads through card memory \
+             (VICTORY_SEND_BAR=1) are available",
+            false,
+        )),
+        (false, true) => Some((
+            "the card's memory is not mapped by the CPU: GPU upload heaps are unavailable (they \
+             need Resizable BAR on in the BIOS/UEFI, Windows 11 24H2 (build 26100) or newer, and \
+             a driver that offers them), so ReBAR mapped windows (VICTORY_WINDOWS_BAR_MB, part of \
+             the launcher's Extra GPU optimizations) and submission uploads through card memory \
+             (VICTORY_SEND_BAR=1) are off, and windows and uploads go through card buffers and the \
+             upload heap as before",
+            true,
+        )),
+    }
+}
 
 impl Host {
     /// The card's memory as the system accounts it to this process, in
@@ -10274,14 +10308,15 @@ impl Host {
     }
 
     /// Whether buffers can lie in the card's memory and be mapped by the CPU
-    /// (`D3D12_HEAP_TYPE_GPU_UPLOAD`: a resizable BAR, and a system and driver
-    /// that offer it); logged once.
+    /// (`D3D12_HEAP_TYPE_GPU_UPLOAD`: a resizable BAR, a Windows 11 24H2 or
+    /// newer runtime, and a driver that offers them); asked at startup, and
+    /// logged once ([`upload_heap_line`]). `VICTORY_REBAR_WARN=0`: no line.
     pub(crate) fn mapped_card_memory(&self) -> bool {
         static THERE: OnceLock<bool> = OnceLock::new();
         *THERE.get_or_init(|| {
             let mut options = D3D12_FEATURE_DATA_D3D12_OPTIONS16::default();
             // SAFETY: writes `options` of the given size.
-            let ok = unsafe {
+            let asked = unsafe {
                 self.device
                     .CheckFeatureSupport(
                         D3D12_FEATURE_D3D12_OPTIONS16,
@@ -10290,8 +10325,15 @@ impl Host {
                     )
                     .is_ok()
             };
-            let supported = ok && options.GPUUploadHeapSupported.as_bool();
-            tracing::info!(supported, "card memory the CPU maps");
+            let supported = asked && options.GPUUploadHeapSupported.as_bool();
+            let on = crate::toggled!("VICTORY_REBAR_WARN");
+            if let Some((note, warning)) = upload_heap_line(supported, on) {
+                if warning {
+                    tracing::warn!(supported, "{note}");
+                } else {
+                    tracing::info!(supported, "{note}");
+                }
+            }
             supported
         })
     }

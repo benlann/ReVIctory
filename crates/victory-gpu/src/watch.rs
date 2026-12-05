@@ -3754,20 +3754,34 @@ struct Guards {
 struct Opened {
     at: std::time::Instant,
     hot: u8,
+    /// How many times in a row it was written late ([`HOT_ENTER`]) and kept
+    /// its heat all the same ([`HOT_FORGIVEN`]).
+    late: u8,
 }
 
 /// How long a block the title writes again soon after each time it is taken
 /// rests at most (renderer port #6, `VICTORY_GUARD_HOT=<ms>`; unset or 0:
 /// off, [`rest`] for all). A block opened by a fault within its rest and
-/// [`HOT_GRACE`] more after it last was rests twice as long the next time, up
-/// to this (with per-block phase jitter so blocks opened on the same frame do
-/// not expire in a synchronized `VirtualProtect` storm); one written after a
+/// [`HOT_ENTER`] more after it last was rests twice as long the next time, up
+/// to this; a hot one opened within [`HOT_GRACE`] rests as long as it did
+/// (with per-block phase jitter so blocks opened on the same frame do not
+/// expire in a synchronized `VirtualProtect` storm); one written after a
 /// longer pause steps down gently before resetting to [`rest`]. Such a block
 /// is told as written at every asking while it rests (as a resting block
 /// always was), so what is missed is nothing; what it costs is a look at its
 /// bytes at every refresh of a copy over it instead of a protection change and
 /// a fault each time.
 const HOT_GRACE: std::time::Duration = std::time::Duration::from_millis(250);
+/// How soon after its rest a block must be written again to grow hotter
+/// (about a frame and a half: only a block written nearly every frame gains
+/// from resting, since a resting block is told as written, and every copy
+/// over it refreshed, at every asking). [`HOT_GRACE`] only keeps the heat a
+/// block already has; it neither makes a cold block hot nor a hot one hotter.
+const HOT_ENTER: std::time::Duration = std::time::Duration::from_millis(50);
+/// How many late writes in a row a hot block is forgiven (a hitch is a frame
+/// or two; a block late every time is one written every few frames, which a
+/// burst of writes once made hot and nothing else would ever cool).
+const HOT_FORGIVEN: u8 = 2;
 const HOT_COOLDOWN: std::time::Duration = std::time::Duration::from_secs(1);
 
 fn hot_rest() -> std::time::Duration {
@@ -3994,27 +4008,42 @@ impl Guards {
         }
         put_count(block).store(0, std::sync::atomic::Ordering::Relaxed);
         let now = std::time::Instant::now();
-        let hot = if hot_rest().is_zero() {
-            0
+        let (hot, late) = if hot_rest().is_zero() {
+            (0, 0)
         } else {
             match opened.get(&block) {
-                // Written again within its rest plus `HOT_GRACE` (250 ms, wide
-                // enough that a single heavy frame / loading hitch cannot kick
-                // hot blocks back to 0 and trigger a VirtualProtect death
-                // spiral): hotter.
-                Some(o) if now.duration_since(o.at) < o.rest(block, rest) + HOT_GRACE => {
-                    port6_count(P6_HOT, 1);
-                    o.hot.max(1).saturating_add(1).min(16)
+                Some(o) => {
+                    // How long after its rest ended the block was written.
+                    let late = now.duration_since(o.at).saturating_sub(o.rest(block, rest));
+                    // (`VICTORY_HOT_ENTER=0`: `HOT_GRACE` for growing hotter
+                    // too and any number forgiven, as it was, to measure one
+                    // against the other.)
+                    let narrow = crate::toggled!("VICTORY_HOT_ENTER");
+                    if late < if narrow { HOT_ENTER } else { HOT_GRACE } {
+                        // Written again right after its rest: hotter.
+                        port6_count(P6_HOT, 1);
+                        (o.hot.max(1).saturating_add(1).min(16), 0)
+                    } else if narrow && o.late >= HOT_FORGIVEN {
+                        (0, 0)
+                    } else if o.hot > 0 && late < HOT_GRACE {
+                        // A hot block written again within `HOT_GRACE` (250 ms,
+                        // wide enough that a single heavy frame / loading
+                        // hitch cannot kick hot blocks back to 0 and trigger a
+                        // VirtualProtect death spiral): as hot as it was.
+                        (o.hot, o.late.saturating_add(1))
+                    } else if o.hot > 1 && late < HOT_COOLDOWN {
+                        // Written again after a longer pause (< 1 s past
+                        // rest): step down gently instead of snapping
+                        // straight back to 0.
+                        (o.hot - 1, o.late.saturating_add(1))
+                    } else {
+                        (0, 0)
+                    }
                 }
-                // Written again after a longer pause (< 1 s past rest): step
-                // down gently instead of snapping straight back to 0.
-                Some(o) if o.hot > 1 && now.duration_since(o.at) < o.rest(block, rest) + HOT_COOLDOWN => {
-                    o.hot - 1
-                }
-                _ => 0,
+                None => (0, 0),
             }
         };
-        opened.insert(block, Opened { at: now, hot });
+        opened.insert(block, Opened { at: now, hot, late });
     }
 }
 

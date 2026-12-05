@@ -2898,7 +2898,7 @@ mod kernel_write_tests {
         // Per-block phase jitter spreads a saturated hot block's expiry across [750ms, 1250ms)
         // so blocks opened on the same frame do not expire simultaneously in one frame.
         let rest = std::time::Duration::from_millis(3);
-        let opened = super::Opened { at: std::time::Instant::now(), hot: 10 };
+        let opened = super::Opened { at: std::time::Instant::now(), hot: 10, late: 0 };
         let mut min_ms = u128::MAX;
         let mut max_ms = 0u128;
         let mut distinct = std::collections::HashSet::new();
@@ -2912,17 +2912,54 @@ mod kernel_write_tests {
         assert!(distinct.len() > 32, "expected wide expiry spread, got {} distinct ms values", distinct.len());
         assert!(max_ms - min_ms >= 350, "expected >= 350 ms spread, got {}..{}", min_ms, max_ms);
 
-        // A hot block written again after a 110 ms hitch (previously > 53 ms reset it to hot=0)
-        // stays hot instead of falling into a per-frame VirtualProtect death spiral.
+        // A hot block written again 110 ms after its rest ended (a hitch; previously > 53 ms reset
+        // it to hot=0) keeps its heat instead of falling into a per-frame VirtualProtect death spiral.
         let g = super::guards();
         let block = 0x7_7777usize;
+        let hot5 = super::Opened { at: std::time::Instant::now(), hot: 5, late: 0 }.rest(block, rest);
         {
             let mut map = g.opened.lock().unwrap();
-            map.insert(block, super::Opened { at: std::time::Instant::now() - std::time::Duration::from_millis(110), hot: 0 });
+            map.insert(
+                block,
+                super::Opened { at: std::time::Instant::now() - hot5 - std::time::Duration::from_millis(110), hot: 5, late: 0 },
+            );
         }
         g.opened(block);
         let after_hitch = g.opened.lock().unwrap().get(&block).copied().unwrap();
-        assert!(after_hitch.hot >= 2, "expected hot promotion after 110ms hitch, got hot={}", after_hitch.hot);
+        assert_eq!(after_hitch.hot, 5, "expected the heat kept after a 110ms hitch");
+        assert_eq!(after_hitch.late, 1);
+
+        // Late for the third time in a row, it is no hitch: the block is written every few frames,
+        // and goes cold.
+        {
+            let mut map = g.opened.lock().unwrap();
+            map.insert(
+                block,
+                super::Opened { at: std::time::Instant::now() - hot5 - std::time::Duration::from_millis(110), hot: 5, late: 2 },
+            );
+        }
+        g.opened(block);
+        let third = g.opened.lock().unwrap().get(&block).copied().unwrap();
+        assert_eq!((third.hot, third.late), (0, 0), "expected a block late three times in a row to go cold");
+
+        // A cold block written again 110 ms later (every third frame or so) stays cold: resting it
+        // would refresh every copy over it at every asking for one write in three frames.
+        {
+            let mut map = g.opened.lock().unwrap();
+            map.insert(block, super::Opened { at: std::time::Instant::now() - std::time::Duration::from_millis(110), hot: 0, late: 0 });
+        }
+        g.opened(block);
+        let cold = g.opened.lock().unwrap().get(&block).copied().unwrap();
+        assert_eq!(cold.hot, 0, "expected a cold block to stay cold after 110ms");
+
+        // A cold block written again 20 ms later (the next frame) grows hot.
+        {
+            let mut map = g.opened.lock().unwrap();
+            map.insert(block, super::Opened { at: std::time::Instant::now() - std::time::Duration::from_millis(20), hot: 0, late: 0 });
+        }
+        g.opened(block);
+        let entered = g.opened.lock().unwrap().get(&block).copied().unwrap();
+        assert_eq!(entered.hot, 2, "expected hot promotion on a next-frame write");
 
         // After a longer pause (> HOT_GRACE past rest, < HOT_COOLDOWN), step down gently instead of snapping to 0.
         {
@@ -2932,6 +2969,7 @@ mod kernel_write_tests {
                 super::Opened {
                     at: std::time::Instant::now() - std::time::Duration::from_millis(1700),
                     hot: 8,
+                    late: 0,
                 },
             );
         }

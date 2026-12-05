@@ -6,10 +6,11 @@
 //! page instead of faulting: some 35,000 calls a frame, each of which locks
 //! the pages it copies, 39 ms of kernel time on the submitting thread alone.
 //!
-//! [`copy`] is one `rep movsb`. A fault in it is taken by the handler of
-//! [`crate::watch`] (`on_write`, the first in the process), which opens a
-//! block we guard ourselves and lets the copy go on, and otherwise sends it
-//! to its failing exit. `VICTORY_SAFE_COPY=0`: through the kernel, as before.
+//! [`copy`] is one `rep movsb` (32-byte SSE2 moves under [`small_copy`]'s
+//! limit). A fault in it is taken by the handler of [`crate::watch`]
+//! (`on_write`, the first in the process), which opens a block we guard
+//! ourselves and lets the copy go on, and otherwise sends it to its failing
+//! exit. `VICTORY_SAFE_COPY=0`: through the kernel, as before.
 
 use std::sync::OnceLock;
 
@@ -18,7 +19,8 @@ std::arch::global_asm!(
     ".globl victory_safe_copy_at",
     ".globl victory_safe_copy_after",
     ".globl victory_safe_copy_failed",
-    // rcx destination, rdx source, r8 bytes; eax: whether all were copied.
+    // rcx destination, rdx source, r8 bytes, r9 the small-copy limit
+    // ([`small_copy`]); eax: whether all were copied.
     // A leaf that leaves the stack alone (the two registers it must give
     // back are kept in volatile ones), so a stack walk through it works.
     "victory_safe_copy:",
@@ -28,6 +30,49 @@ std::arch::global_asm!(
     "mov rsi, rdx",
     "mov rcx, r8",
     "victory_safe_copy_at:",
+    // Under the limit ([`small_copy`]): 32-byte SSE2 moves, then 8-byte ones
+    // and single bytes, all inside the fault range, so a fault leaves through
+    // the failing exit as one in `rep movsb` does. `rep movsb` starts slowly
+    // on Zen 2: 256-byte pieces went 3.9-6.0 GB/s against memcpy's 15-16 GB/s
+    // (Darner's copy_costs on a Ryzen 7 3700X); from 4 KiB it is as fast as
+    // anything (memory bound).
+    "cmp rcx, r9",
+    "jae 17f",
+    "cmp rcx, 32",
+    "jb 13f",
+    "12:",
+    "movdqu xmm0, xmmword ptr [rsi]",
+    "movdqu xmm1, xmmword ptr [rsi + 16]",
+    "movdqu xmmword ptr [rdi], xmm0",
+    "movdqu xmmword ptr [rdi + 16], xmm1",
+    "add rsi, 32",
+    "add rdi, 32",
+    "sub rcx, 32",
+    "cmp rcx, 32",
+    "jae 12b",
+    "13:",
+    "cmp rcx, 8",
+    "jb 15f",
+    "14:",
+    "mov rax, qword ptr [rsi]",
+    "mov qword ptr [rdi], rax",
+    "add rsi, 8",
+    "add rdi, 8",
+    "sub rcx, 8",
+    "cmp rcx, 8",
+    "jae 14b",
+    "15:",
+    "test rcx, rcx",
+    "jz victory_safe_copy_after",
+    "16:",
+    "mov al, byte ptr [rsi]",
+    "mov byte ptr [rdi], al",
+    "inc rsi",
+    "inc rdi",
+    "dec rcx",
+    "jnz 16b",
+    "jmp victory_safe_copy_after",
+    "17:",
     "rep movsb",
     "victory_safe_copy_after:",
     "mov eax, 1",
@@ -174,7 +219,7 @@ std::arch::global_asm!(
 );
 
 unsafe extern "system" {
-    fn victory_safe_copy(dst: *mut u8, src: *const u8, len: usize) -> u32;
+    fn victory_safe_copy(dst: *mut u8, src: *const u8, len: usize, small: usize) -> u32;
     fn victory_safe_copy_at();
     fn victory_safe_copy_after();
     fn victory_safe_copy_failed();
@@ -396,9 +441,45 @@ pub(crate) fn on() -> bool {
 /// Of the two ranges, what is not title memory must be valid, and no Rust
 /// reference may cover the destination. [`on`] must have been asked.
 pub(crate) unsafe fn copy(dst: *mut u8, src: *const u8, len: usize) -> bool {
+    // SAFETY: the caller's; the limit is the same for every call.
+    unsafe { copy_with_limit(dst, src, len, small_copy()) }
+}
+
+/// [`copy`], with the small-copy limit given: copies under `limit` bytes go
+/// by SSE2 moves and the rest by `rep movsb` (`0`: all by `rep movsb`). Tests
+/// call it to try both methods on the same bytes.
+///
+/// # Safety
+/// As [`copy`]'s.
+unsafe fn copy_with_limit(dst: *mut u8, src: *const u8, len: usize, limit: usize) -> bool {
     // SAFETY: a fault on either side leaves through the failing exit
     // ([`failing_exit`]); the rest is the caller's.
-    unsafe { victory_safe_copy(dst, src, len) != 0 }
+    unsafe { victory_safe_copy(dst, src, len, limit) != 0 }
+}
+
+/// The small-copy limit unless `VICTORY_SMALL_COPY_KB` says otherwise: 1024
+/// bytes, Darner's measured value (`rep movsb` copied 256-byte pieces at
+/// 3.9-6.0 GB/s against a plain memcpy's 15-16 GB/s; from 4 KiB the two were
+/// alike, on a Ryzen 7 3700X).
+const SMALL_COPY_DEFAULT: usize = 1024;
+
+/// Copies under this many bytes go by SSE2 moves, the rest by `rep movsb`
+/// (`VICTORY_SMALL_COPY_KB=<KiB>`, at least 16, `0`: all by `rep movsb`, as
+/// before). Unset: [`SMALL_COPY_DEFAULT`].
+fn small_copy() -> usize {
+    static BYTES: OnceLock<usize> = OnceLock::new();
+    *BYTES.get_or_init(|| small_copy_from(std::env::var("VICTORY_SMALL_COPY_KB").ok().as_deref()))
+}
+
+/// [`small_copy`] for a value of `VICTORY_SMALL_COPY_KB`: 0 for `0`; KiB
+/// clamped to at least 16 otherwise; [`SMALL_COPY_DEFAULT`] when unset or not
+/// a number.
+fn small_copy_from(value: Option<&str>) -> usize {
+    match value.and_then(|v| v.trim().parse::<usize>().ok()) {
+        Some(0) => 0,
+        Some(kib) => kib.max(16).saturating_mul(1024),
+        None => SMALL_COPY_DEFAULT,
+    }
 }
 
 /// For the fault handler: where a fault at instruction `at` is to go on, if
@@ -468,6 +549,76 @@ mod tests {
                     assert_eq!(to[da..da + len], from[sa..sa + len]);
                     assert!(to[..da].iter().chain(&to[da + len..]).all(|&x| x == 0xEE));
                 }
+            }
+        }
+    }
+
+    /// The switch: unset is Darner's 1024 bytes, `0` turns the small method
+    /// off, values are KiB and at least 16, and anything else is the default.
+    #[test]
+    fn the_small_copy_limit_is_read_or_the_default() {
+        assert_eq!(small_copy_from(None), SMALL_COPY_DEFAULT);
+        for junk in ["", " ", "x", "-16", "16.0", "0x10"] {
+            assert_eq!(small_copy_from(Some(junk)), SMALL_COPY_DEFAULT, "{junk:?}");
+        }
+        assert_eq!(small_copy_from(Some("0")), 0);
+        // At least 16 KiB: a smaller number is raised, not made smaller.
+        assert_eq!(small_copy_from(Some("1")), 16 << 10);
+        assert_eq!(small_copy_from(Some("16")), 16 << 10);
+        assert_eq!(small_copy_from(Some(" 32 ")), 32 << 10);
+        assert_eq!(small_copy_from(Some("1024")), 1 << 20);
+    }
+
+    /// Both methods copy the same bytes at every length and alignment: the
+    /// small path is SSE2 moves up to its limit, the other `rep movsb`.
+    #[test]
+    fn both_copy_methods_copy_identical_bytes() {
+        assert!(on());
+        let (a, b) = (Pages::new(1 << 16), Pages::new(1 << 16));
+        a.fill();
+        for len in [
+            0usize, 1, 3, 7, 8, 9, 16, 17, 31, 32, 33, 63, 64, 65, 100, 255, 513, 1023, 1024,
+            1025, 4096, 4097, 60_000,
+        ] {
+            for (da, sa) in [(0usize, 0usize), (1, 0), (0, 3), (5, 2)] {
+                // 0: all by `rep movsb`; usize::MAX: all by SSE2 moves.
+                for limit in [0usize, usize::MAX] {
+                    // SAFETY: inside the two allocations.
+                    unsafe {
+                        std::ptr::write_bytes(b.0, 0xEE, b.1);
+                        let done = copy_with_limit(b.0.add(da), a.0.add(sa), len, limit);
+                        assert!(done, "limit {limit} len {len}");
+                        let to = std::slice::from_raw_parts(b.0, b.1);
+                        let from = std::slice::from_raw_parts(a.0, a.1);
+                        assert_eq!(to[da..da + len], from[sa..sa + len], "limit {limit} len {len}");
+                        assert!(
+                            to[..da].iter().chain(&to[da + len..]).all(|&x| x == 0xEE),
+                            "limit {limit} len {len} bytes beside the copy"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    /// A page that is not there fails the copy by either method, and the
+    /// pages beside it still go through.
+    #[test]
+    fn both_copy_methods_fail_a_missing_page() {
+        assert!(on());
+        let (a, b) = (Pages::new(2 << 12), Pages::new(2 << 12));
+        a.fill();
+        let mut old = 0;
+        for limit in [0usize, usize::MAX] {
+            // SAFETY: pages of our allocations; the source's second is gone.
+            unsafe {
+                assert!(copy(b.0, a.0, 4096));
+                VirtualProtect(a.0.add(4096).cast(), 4096, PAGE_NOACCESS, &mut old);
+                assert!(!copy_with_limit(b.0, a.0, 8192, limit), "limit {limit}");
+                assert!(!copy_with_limit(b.0.add(1), a.0.add(4000), 1200, limit), "limit {limit}");
+                assert!(copy_with_limit(b.0, a.0, 4096, limit), "limit {limit}");
+                VirtualProtect(a.0.add(4096).cast(), 4096, PAGE_READWRITE, &mut old);
+                assert!(copy_with_limit(b.0, a.0, 8192, limit), "limit {limit}");
             }
         }
     }

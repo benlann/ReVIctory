@@ -549,7 +549,17 @@ fn clamp_into(
 ) -> bool {
     list.time_tag("indirect_clamp");
     let before = list.indirect_state(dst);
-    let recorded = record_clamp_as(c, &list.list, (dst, before), budget, src, count, spec, ahead);
+    let recorded = record_clamp_rec(
+        c,
+        &list.list,
+        batch::join_barriers(),
+        (dst, before),
+        budget,
+        src,
+        count,
+        spec,
+        ahead,
+    );
     if recorded {
         list.indirect_readable(dst);
     }
@@ -562,9 +572,29 @@ fn clamp_into(
 /// their draws ([`bound_ahead`]). False, with nothing recorded, if the
 /// layout or the addresses do not fit the clamp.
 #[allow(clippy::too_many_arguments)]
+#[cfg(test)]
 fn record_clamp_as(
     c: &Clamp,
     l: &ID3D12GraphicsCommandList,
+    dst: (&ID3D12Resource, D3D12_RESOURCE_STATES),
+    budget: u64,
+    src: (&ID3D12Resource, u64),
+    count: Option<(&ID3D12Resource, u64)>,
+    spec: (u32, u32, u32),
+    ahead: bool,
+) -> bool {
+    let rec = crate::host::rec::Rec::new(l.clone());
+    record_clamp_rec(c, &rec, false, dst, budget, src, count, spec, ahead)
+}
+
+/// Records the clamp into `dst` through [`crate::host::rec::Rec`] (which is in
+/// state `before`, left in `INDIRECT_ARGUMENT`) and coalesces pre/post
+/// barriers with adjacent enhanced global barriers when `join_barriers` is on.
+#[allow(clippy::too_many_arguments)]
+fn record_clamp_rec(
+    c: &Clamp,
+    rec: &crate::host::rec::Rec,
+    join_barriers: bool,
     (dst, before): (&ID3D12Resource, D3D12_RESOURCE_STATES),
     budget: u64,
     (src, src_offset): (&ID3D12Resource, u64),
@@ -619,13 +649,7 @@ fn record_clamp_as(
     };
     let constants = [kind, stride, records, args_offset, has_count | (u32::from(ahead) << 1), count_offset];
     // SAFETY: an open list; our root signature and pipeline; live source,
-    // count, scratch destination, and budget buffers. `src` and `count` stay
-    // in `COMMON` / `GENERIC_READ` via implicit buffer promotion while `dst`
-    // transitions `before -> UNORDERED_ACCESS -> INDIRECT_ARGUMENT`. Moving
-    // it out of `INDIRECT_ARGUMENT` orders this clamp's writes after every
-    // earlier execution's reads of the scratch buffer; nothing else writes it.
-    // Diagnostics: counted; `VICTORY_BARRIER_TEST=indirect` leaves the two
-    // waits for every earlier shader write out (the state changes stay).
+    // count, scratch destination, and budget buffers.
     #[cfg(feature = "diagnostics")]
     crate::copystat::add(crate::copystat::C::IndirectBounded, 1);
     #[cfg(feature = "diagnostics")]
@@ -643,22 +667,30 @@ fn record_clamp_as(
     );
     let skip = usize::from(!waits);
     unsafe {
-        // Earlier shader writes (the title's argument and count passes) first.
-        l.ResourceBarrier(&first[skip..]);
+        if join_barriers {
+            rec.barriers(&first[skip..]);
+        } else {
+            rec.ResourceBarrier(&first[skip..]);
+        }
         if records > 0 {
-            l.SetComputeRootSignature(&c.root);
-            l.SetPipelineState(&c.pso);
-            l.SetComputeRoot32BitConstants(0, 6, constants.as_ptr().cast(), 0);
-            l.SetComputeRootShaderResourceView(1, src_gpu);
-            l.SetComputeRootShaderResourceView(2, count_gpu);
-            l.SetComputeRootUnorderedAccessView(3, dst_gpu);
-            l.SetComputeRootUnorderedAccessView(4, budget);
-            l.Dispatch(records.div_ceil(64), 1, 1);
+            let s = rec.quiet();
+            s.SetComputeRootSignature(&c.root);
+            s.SetPipelineState(&c.pso);
+            s.SetComputeRoot32BitConstants(0, 6, constants.as_ptr().cast(), 0);
+            s.SetComputeRootShaderResourceView(1, src_gpu);
+            s.SetComputeRootShaderResourceView(2, count_gpu);
+            s.SetComputeRootUnorderedAccessView(3, dst_gpu);
+            s.SetComputeRootUnorderedAccessView(4, budget);
+            rec.Dispatch(records.div_ceil(64), 1, 1);
         }
         // Only `dst` is read before the next clamp pass (which starts with a UAV
         // barrier for `budget`): transitioning `dst` to `INDIRECT_ARGUMENT`
         // suffices without a trailing global UAV drain.
-        l.ResourceBarrier(&[after]);
+        if join_barriers {
+            rec.barriers(&[after]);
+        } else {
+            rec.ResourceBarrier(&[after]);
+        }
     }
     true
 }

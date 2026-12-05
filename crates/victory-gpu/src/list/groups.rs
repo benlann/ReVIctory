@@ -633,6 +633,70 @@ pub(crate) fn valid(s: Scopes) -> Option<Scopes> {
     scopes_valid(&v).then_some(v)
 }
 
+/// Legacy `D3D12_RESOURCE_STATES` corresponding to an enhanced barrier's
+/// depth post-write `(access_after, sync_after)` scopes, or `None` if any
+/// unsupported/write access bit or inactive `COMMON` is present.
+pub(crate) fn depth_after_state(access_after: u32, sync_after: u32) -> Option<u32> {
+    const ALLOWED: u32 = access::DEPTH_STENCIL_READ | access::SHADER_RESOURCE | access::COPY_SOURCE;
+    const LEGACY_DEPTH_READ: u32 = 0x20;
+    const LEGACY_SHADER_RESOURCE: u32 = 0x40 | 0x80;
+    const LEGACY_COPY_SOURCE: u32 = 0x800;
+    if access_after & access::NO_ACCESS != 0 {
+        return None;
+    }
+    if access_after == access::COMMON {
+        return (sync_after != sync::NONE).then_some(0);
+    }
+    if access_after & !ALLOWED != 0 {
+        return None;
+    }
+    let mut state = 0u32;
+    if access_after & access::DEPTH_STENCIL_READ != 0 {
+        state |= LEGACY_DEPTH_READ;
+    }
+    if access_after & access::SHADER_RESOURCE != 0 {
+        state |= LEGACY_SHADER_RESOURCE;
+    }
+    if access_after & access::COPY_SOURCE != 0 {
+        state |= LEGACY_COPY_SOURCE;
+    }
+    (state != 0).then_some(state)
+}
+
+/// Strips `DEPTH_STENCIL_WRITE` from a texture barrier's `before` scopes after
+/// `ensure_state` has emitted the legacy transition on the host depth copy.
+/// Uses `(sync::NONE, access::NO_ACCESS)` when nothing remains so `side()` does
+/// not treat `COMMON` (`0`) as an all-access global barrier.
+pub(crate) fn strip_depth_write(mut s: Scopes) -> Scopes {
+    let rest = s.access_before & !access::DEPTH_STENCIL_WRITE;
+    if rest == 0 {
+        s.sync_before = sync::NONE;
+        s.access_before = access::NO_ACCESS;
+    } else {
+        s.access_before = rest;
+        if rest & access::DEPTH_STENCIL_READ == 0 && s.sync_before & !sync::DEPTH_STENCIL != 0 {
+            s.sync_before &= !sync::DEPTH_STENCIL;
+        }
+    }
+    s
+}
+
+/// Strips `UNORDERED_ACCESS` from a texture barrier's `before` scopes after
+/// `ensure_state_from` has emitted a legacy transition out of
+/// `UNORDERED_ACCESS` on the plain host texture. Uses `(sync::NONE,
+/// access::NO_ACCESS)` when nothing remains so `side()` does not treat
+/// `COMMON` (`0`) as an all-access global barrier.
+pub(crate) fn strip_uav_write(mut s: Scopes) -> Scopes {
+    let rest = s.access_before & !access::UNORDERED_ACCESS;
+    if rest == 0 {
+        s.sync_before = sync::NONE;
+        s.access_before = access::NO_ACCESS;
+    } else {
+        s.access_before = rest;
+    }
+    s
+}
+
 /// One side of a barrier: no access, every access, or these accesses of a
 /// buffer.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1586,6 +1650,138 @@ mod gpu {
             }
             eprintln!("{wild} sanitized barriers taken");
         }
+    }
+
+    #[test]
+    fn depth_after_state_maps_allowed_reads_or_common_and_rejects_others() {
+        assert_eq!(depth_after_state(access::SHADER_RESOURCE, sync::ALL_SHADING), Some(0x40 | 0x80));
+        assert_eq!(depth_after_state(access::DEPTH_STENCIL_READ, sync::DEPTH_STENCIL), Some(0x20));
+        assert_eq!(
+            depth_after_state(access::DEPTH_STENCIL_READ | access::SHADER_RESOURCE, sync::ALL_SHADING),
+            Some(0x20 | 0x40 | 0x80)
+        );
+        assert_eq!(depth_after_state(access::COPY_SOURCE, sync::COPY), Some(0x800));
+        assert_eq!(depth_after_state(access::COMMON, sync::ALL), Some(0));
+        assert_eq!(depth_after_state(access::COMMON, sync::NONE), None);
+        for bad in [
+            access::NO_ACCESS,
+            access::UNORDERED_ACCESS,
+            access::DEPTH_STENCIL_WRITE,
+            access::RENDER_TARGET,
+            access::COPY_DEST,
+            access::SHADER_RESOURCE | access::NO_ACCESS,
+            access::SHADER_RESOURCE | access::UNORDERED_ACCESS,
+        ] {
+            assert_eq!(depth_after_state(bad, sync::ALL), None, "unexpected mapping for {bad:#x}");
+        }
+    }
+
+    #[test]
+    fn strip_depth_write_avoids_target_drain_and_preserves_companion_or_other_writes() {
+        let depth_item = Item::Texture(TextureBarrier {
+            scopes: Scopes {
+                sync_before: sync::DEPTH_STENCIL,
+                sync_after: sync::COMPUTE_SHADING,
+                access_before: access::DEPTH_STENCIL_WRITE,
+                access_after: access::SHADER_RESOURCE,
+            },
+            layout_before: 0,
+            layout_after: 0,
+            resource: 1 as This,
+            subresources: [0; 6],
+            flags: 0,
+        });
+        assert_eq!(
+            plan_with_info(&[depth_item], true, true, |_| Texture::Plain),
+            (Plan::Drain(Why::Target), false)
+        );
+
+        let Item::Texture(mut stripped_tb) = depth_item else { unreachable!() };
+        stripped_tb.scopes = strip_depth_write(stripped_tb.scopes);
+        assert_eq!(stripped_tb.scopes.sync_before, sync::NONE);
+        assert_eq!(stripped_tb.scopes.access_before, access::NO_ACCESS);
+        let stripped_item = Item::Texture(stripped_tb);
+        assert_eq!(
+            plan_with_info(&[stripped_item], true, true, |_| Texture::Plain),
+            (Plan::Nothing, false)
+        );
+
+        let depth_common = Item::Texture(TextureBarrier {
+            scopes: Scopes {
+                sync_before: sync::DEPTH_STENCIL,
+                sync_after: sync::ALL,
+                access_before: access::DEPTH_STENCIL_WRITE,
+                access_after: access::COMMON,
+            },
+            layout_before: 0,
+            layout_after: 0,
+            resource: 1 as This,
+            subresources: [0; 6],
+            flags: 0,
+        });
+        let Item::Texture(mut stripped_common) = depth_common else { unreachable!() };
+        stripped_common.scopes = strip_depth_write(stripped_common.scopes);
+        assert_eq!(
+            plan_with_info(&[Item::Texture(stripped_common)], true, true, |_| Texture::Plain),
+            (Plan::Nothing, false)
+        );
+
+        let companion = Item::Buffer(BufferBarrier {
+            scopes: Scopes {
+                sync_before: sync::COMPUTE_SHADING,
+                sync_after: sync::PIXEL_SHADING,
+                access_before: access::UNORDERED_ACCESS,
+                access_after: access::SHADER_RESOURCE,
+            },
+            resource: 2 as This,
+            offset: 0,
+            size: u64::MAX,
+        });
+        let (with_companion, _) = plan_with_info(&[stripped_item, companion], true, true, |_| Texture::Plain);
+        assert!(matches!(with_companion, Plan::Global(_)), "got {with_companion:?}");
+
+        let mixed = strip_depth_write(Scopes {
+            sync_before: sync::DEPTH_STENCIL | sync::RENDER_TARGET,
+            sync_after: sync::PIXEL_SHADING,
+            access_before: access::DEPTH_STENCIL_WRITE | access::RENDER_TARGET,
+            access_after: access::SHADER_RESOURCE,
+        });
+        assert_eq!(mixed.sync_before, sync::RENDER_TARGET);
+        assert_eq!(mixed.access_before, access::RENDER_TARGET);
+    }
+
+    #[test]
+    fn strip_uav_write_clears_single_or_combined_access() {
+        let pure_uav = Item::Texture(TextureBarrier {
+            scopes: Scopes {
+                sync_before: sync::COMPUTE_SHADING,
+                sync_after: sync::COMPUTE_SHADING,
+                access_before: access::UNORDERED_ACCESS,
+                access_after: access::SHADER_RESOURCE,
+            },
+            layout_before: 0,
+            layout_after: 0,
+            resource: 1 as This,
+            subresources: [0; 6],
+            flags: 0,
+        });
+        let Item::Texture(mut stripped_tb) = pure_uav else { unreachable!() };
+        stripped_tb.scopes = strip_uav_write(stripped_tb.scopes);
+        assert_eq!(stripped_tb.scopes.sync_before, sync::NONE);
+        assert_eq!(stripped_tb.scopes.access_before, access::NO_ACCESS);
+        assert_eq!(
+            plan_with_info(&[Item::Texture(stripped_tb)], true, true, |_| Texture::Plain),
+            (Plan::Nothing, false)
+        );
+
+        let mixed = strip_uav_write(Scopes {
+            sync_before: sync::COMPUTE_SHADING | sync::RENDER_TARGET,
+            sync_after: sync::PIXEL_SHADING,
+            access_before: access::UNORDERED_ACCESS | access::RENDER_TARGET,
+            access_after: access::SHADER_RESOURCE,
+        });
+        assert_eq!(mixed.sync_before, sync::COMPUTE_SHADING | sync::RENDER_TARGET);
+        assert_eq!(mixed.access_before, access::RENDER_TARGET);
     }
 }
 

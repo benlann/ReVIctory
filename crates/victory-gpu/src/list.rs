@@ -1018,17 +1018,24 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> 
     0
 }
 
+/// Moves a title texture's host copy to `state` in the list, if needed,
+/// returning the previous host state when a legacy transition was recorded.
+#[cfg(windows)]
+pub(crate) fn ensure_state_from(list: &crate::host::HostList, resource: This, state: u32) -> Option<u32> {
+    use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_STATES as State;
+    let (texture, before) = list.transition(resource, state)?;
+    let state = crate::host::legal_state(texture, state);
+    let barrier = crate::host::transition(texture, State(before as i32), State(state as i32));
+    // SAFETY: an open list and a live texture (the list's states hold
+    // it).
+    unsafe { list.list.barriers(&[barrier]) };
+    Some(before)
+}
+
 /// Moves a title texture's host copy to `state` in the list, if needed.
 #[cfg(windows)]
 pub(crate) fn ensure_state(list: &crate::host::HostList, resource: This, state: u32) {
-    use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_STATES as State;
-    if let Some((texture, before)) = list.transition(resource, state) {
-        let state = crate::host::legal_state(texture, state);
-        let barrier = crate::host::transition(texture, State(before as i32), State(state as i32));
-        // SAFETY: an open list and a live texture (the list's states hold
-        // it).
-        unsafe { list.list.barriers(&[barrier]) };
-    }
+    let _ = ensure_state_from(list, resource, state);
 }
 
 #[cfg(windows)]
@@ -2671,10 +2678,14 @@ extern "system" fn barrier_groups(this: This, count: u32, groups: *const u8) {
         // texture out of UNORDERED_ACCESS when the title's barrier asks for a
         // shader-resource read layout so it does not stay stuck in UAV state
         // across ExecuteCommandLists.
-        if let Some(items) = items.as_deref() {
+        let mut split_items: Option<Vec<groups::Item>> = None;
+        if let Some(raw) = items.as_deref() {
             const SHADER_READ: u32 = 0x40 | 0x80; // NON_PIXEL_SHADER_RESOURCE | PIXEL_SHADER_RESOURCE
+            const UAV_STATE: u32 = 0x8; // D3D12_RESOURCE_STATE_UNORDERED_ACCESS
             let yt_open = crate::phone_screen::is_youtube_open();
-            for item in items {
+            let split_depth = groups::on() && groups::targets() && enhanced();
+            let split_uav = groups::on() && enhanced();
+            for (i, item) in raw.iter().enumerate() {
                 if yt_open
                     && let groups::Item::Texture(tb) = item
                     && tb.scopes.access_before & groups::access::RENDER_TARGET != 0
@@ -2693,11 +2704,44 @@ extern "system" fn barrier_groups(this: This, count: u32, groups: *const u8) {
                     && crate::resource::made_copy(tb.resource).is_some()
                     && crate::resource::twin(tb.resource).is_none()
                 {
-                    ensure_state(list, tb.resource, SHADER_READ);
+                    let prev = ensure_state_from(list, tb.resource, SHADER_READ);
+                    if split_uav
+                        && prev == Some(UAV_STATE)
+                        && texture_kind(tb.resource) == groups::Texture::Plain
+                        && tb.scopes.sync_before != groups::sync::NONE
+                        && tb.scopes.access_before & groups::access::NO_ACCESS == 0
+                        && tb.scopes.access_before
+                            & (groups::access::TARGET_WRITES | groups::access::COPY_DEST | groups::access::STREAM_OUTPUT)
+                            == 0
+                        && tb.scopes.access_after == groups::access::SHADER_RESOURCE
+                    {
+                        let edited = split_items.get_or_insert_with(|| raw.to_vec());
+                        if let groups::Item::Texture(dst) = &mut edited[i] {
+                            dst.scopes = groups::strip_uav_write(dst.scopes);
+                        }
+                    }
+                }
+                if split_depth
+                    && let groups::Item::Texture(tb) = item
+                    && tb.scopes.sync_before != groups::sync::NONE
+                    && tb.scopes.access_before & groups::access::NO_ACCESS == 0
+                    && tb.scopes.access_before & groups::access::DEPTH_STENCIL_WRITE != 0
+                    && matches!(
+                        texture_kind(tb.resource),
+                        groups::Texture::Plain | groups::Texture::Twin
+                    )
+                    && let Some(legacy_state) =
+                        groups::depth_after_state(tb.scopes.access_after, tb.scopes.sync_after)
+                {
+                    ensure_state(list, tb.resource, legacy_state);
+                    let edited = split_items.get_or_insert_with(|| raw.to_vec());
+                    if let groups::Item::Texture(dst) = &mut edited[i] {
+                        dst.scopes = groups::strip_depth_write(dst.scopes);
+                    }
                 }
             }
         }
-        if groups::on() && precise(list, count, items.as_deref()) {
+        if groups::on() && precise(list, count, split_items.as_deref().or(items.as_deref())) {
             return;
         }
         groups::drained();

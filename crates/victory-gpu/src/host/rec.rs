@@ -76,6 +76,66 @@ struct Held(Vec<D3D12_RESOURCE_BARRIER>, Option<crate::list::groups::Scopes>);
 // SAFETY: borrowed interface pointers of free-threaded objects.
 unsafe impl Send for Held {}
 
+impl Held {
+    /// If `b` is a null UAV barrier and a pending enhanced global barrier can
+    /// widen to cover all UAV writes/reads (`ALL -> ALL`), absorbs `b` (and any
+    /// newly covered UAV barriers in `self.0`) into `self.1`, returning the
+    /// number of folded barriers.
+    fn absorb_null_uav(&mut self, b: &D3D12_RESOURCE_BARRIER) -> Option<u64> {
+        if !is_null_uav(b) {
+            return None;
+        }
+        let g = self.1?;
+        let merged = merge_scopes(g, uav_global_scopes())?;
+        self.1 = Some(merged);
+        let extra = if global_covers_uav(merged) && !self.0.is_empty() {
+            strip_uavs(&mut self.0)
+        } else {
+            0
+        };
+        Some(1 + extra)
+    }
+
+    /// If `self.1` is set and `self.0` holds a null UAV barrier, widens
+    /// `self.1` to cover it and drops covered UAV barriers from `self.0`.
+    fn fold_held_null_uav(&mut self) -> u64 {
+        let Some(cur) = self.1 else {
+            return 0;
+        };
+        if global_covers_uav(cur) && !self.0.is_empty() {
+            return strip_uavs(&mut self.0);
+        }
+        if !self.0.is_empty()
+            && self.0.iter().any(is_null_uav)
+            && let Some(merged) = merge_scopes(cur, uav_global_scopes())
+        {
+            self.1 = Some(merged);
+            return strip_uavs(&mut self.0);
+        }
+        0
+    }
+}
+
+/// Whether `b` is a legacy null UAV barrier (all UAV writes before).
+fn is_null_uav(b: &D3D12_RESOURCE_BARRIER) -> bool {
+    // SAFETY: `Type` checked before accessing `UAV`.
+    b.Type == D3D12_RESOURCE_BARRIER_TYPE_UAV
+        && unsafe { b.Anonymous.UAV.pResource.as_ref() }.is_none()
+}
+
+/// Enhanced global barrier scopes equivalent to (or stronger than) a null UAV
+/// barrier: waits across all GPU stages for UAV writes before any UAV/SRV read
+/// or write.
+fn uav_global_scopes() -> crate::list::groups::Scopes {
+    use crate::list::groups::{access, sync};
+    crate::list::groups::Scopes {
+        sync_before: sync::ALL,
+        sync_after: sync::ALL,
+        access_before: access::UNORDERED_ACCESS,
+        access_after: access::UNORDERED_ACCESS | access::SHADER_RESOURCE,
+    }
+}
+
 /// Combines two validated enhanced global barriers into one valid barrier
 /// covering both, or `None` if the merged scopes cannot be sanitized.
 fn merge_scopes(
@@ -185,7 +245,7 @@ impl Rec {
         }
         let more = more();
         let mut held = self.held.lock().unwrap_or_else(|e| e.into_inner());
-        let global_uav = held.1.is_some_and(global_covers_uav);
+        let mut global_uav = held.1.is_some_and(global_covers_uav);
         if barriers.len() <= 64 {
             let mut keep = 0u64;
             let mut folded = 0u64;
@@ -195,6 +255,9 @@ impl Rec {
                     || (more && fold(&mut held.0, b))
                 {
                     folded += 1;
+                } else if let Some(n) = held.absorb_null_uav(b) {
+                    global_uav = held.1.is_some_and(global_covers_uav);
+                    folded += n;
                 } else {
                     keep |= 1u64 << i;
                 }
@@ -223,14 +286,24 @@ impl Rec {
                 }
             }
         } else {
-            let mut rest: Vec<&D3D12_RESOURCE_BARRIER> = barriers.iter().collect();
-            let before = rest.len();
-            rest.retain(|b| {
-                !(global_uav && b.Type == D3D12_RESOURCE_BARRIER_TYPE_UAV)
-                    && !uav_covered(&held.0, b)
-                    && !(more && fold(&mut held.0, b))
-            });
-            STATS[2].fetch_add((before - rest.len()) as u64, Relaxed);
+            let mut rest: Vec<&D3D12_RESOURCE_BARRIER> = Vec::with_capacity(barriers.len());
+            let mut folded = 0u64;
+            for b in barriers {
+                if (global_uav && b.Type == D3D12_RESOURCE_BARRIER_TYPE_UAV)
+                    || uav_covered(&held.0, b)
+                    || (more && fold(&mut held.0, b))
+                {
+                    folded += 1;
+                } else if let Some(n) = held.absorb_null_uav(b) {
+                    global_uav = held.1.is_some_and(global_covers_uav);
+                    folded += n;
+                } else {
+                    rest.push(b);
+                }
+            }
+            if folded > 0 {
+                STATS[2].fetch_add(folded, Relaxed);
+            }
             // A resource whose state changes again: what is held goes first, so
             // that no call holds two changes of one resource.
             if rest.iter().filter_map(|b| named(b)).any(|r| held.0.iter().filter_map(named).any(|h| h == r)) {
@@ -327,11 +400,9 @@ impl Rec {
                 }
                 None => held.1 = Some(scopes),
             }
-            if held.1.is_some_and(global_covers_uav) && !held.0.is_empty() {
-                let dropped = strip_uavs(&mut held.0);
-                if dropped > 0 {
-                    STATS[2].fetch_add(dropped, Relaxed);
-                }
+            let dropped = held.fold_held_null_uav();
+            if dropped > 0 {
+                STATS[2].fetch_add(dropped, Relaxed);
             }
             self.any.store(true, Relaxed);
             return true;
@@ -662,5 +733,67 @@ mod tests {
         let mut held = vec![uav];
         assert_eq!(strip_uavs(&mut held), 1);
         assert!(held.is_empty());
+    }
+
+    #[test]
+    fn null_uav_merges_into_held_global_barrier() {
+        use crate::list::groups::{Scopes, access, sync};
+        let Some(a) = buffer() else { return };
+        let tr = change(&a, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+        let uav = D3D12_RESOURCE_BARRIER {
+            Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
+            Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+            Anonymous: D3D12_RESOURCE_BARRIER_0 {
+                UAV: std::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER {
+                    pResource: std::mem::ManuallyDrop::new(None),
+                }),
+            },
+        };
+        let partial = Scopes {
+            sync_before: sync::COMPUTE_SHADING,
+            sync_after: sync::EXECUTE_INDIRECT | sync::COMPUTE_SHADING,
+            access_before: access::UNORDERED_ACCESS,
+            access_after: access::INDIRECT_ARGUMENT | access::SHADER_RESOURCE,
+        };
+        let mut held = Held(vec![tr], Some(partial));
+        assert_eq!(held.absorb_null_uav(&uav), Some(1));
+        assert_eq!(held.0.len(), 1);
+        let merged = held.1.expect("merged global barrier");
+        assert_eq!(merged.sync_before, sync::ALL);
+        assert_eq!(merged.sync_after, sync::ALL);
+        assert_eq!(merged.access_before, access::UNORDERED_ACCESS);
+        assert_eq!(
+            merged.access_after,
+            access::INDIRECT_ARGUMENT | access::SHADER_RESOURCE | access::UNORDERED_ACCESS
+        );
+        assert!(global_covers_uav(merged));
+    }
+
+    #[test]
+    fn held_null_uav_merges_when_global_arrives() {
+        use crate::list::groups::{Scopes, access, sync};
+        let Some(a) = buffer() else { return };
+        let tr = change(&a, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+        let uav = D3D12_RESOURCE_BARRIER {
+            Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
+            Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+            Anonymous: D3D12_RESOURCE_BARRIER_0 {
+                UAV: std::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER {
+                    pResource: std::mem::ManuallyDrop::new(None),
+                }),
+            },
+        };
+        let partial = Scopes {
+            sync_before: sync::COMPUTE_SHADING,
+            sync_after: sync::EXECUTE_INDIRECT | sync::COMPUTE_SHADING,
+            access_before: access::UNORDERED_ACCESS,
+            access_after: access::INDIRECT_ARGUMENT | access::SHADER_RESOURCE,
+        };
+        let mut held = Held(vec![tr, uav], Some(partial));
+        assert_eq!(held.fold_held_null_uav(), 1);
+        assert_eq!(held.0.len(), 1);
+        assert_eq!(held.0[0].Type, D3D12_RESOURCE_BARRIER_TYPE_TRANSITION);
+        let merged = held.1.expect("merged global barrier");
+        assert!(global_covers_uav(merged));
     }
 }

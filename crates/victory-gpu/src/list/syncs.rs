@@ -93,7 +93,7 @@ pub(crate) fn groups_hold_parser(items: Option<&[super::groups::Item]>) -> bool 
 }
 
 /// Whether the argument clamps' batch stays open across waits that do not
-/// hold the parser (`VICTORY_BATCH_PFP=1`, off; A/B-able).
+/// hold the parser (`VICTORY_BATCH_PFP`, on by default; `0`: off; A/B-able).
 #[cfg(windows)]
 pub(crate) fn batch_pfp() -> bool {
     #[cfg(feature = "diagnostics")]
@@ -101,7 +101,7 @@ pub(crate) fn batch_pfp() -> bool {
         return on;
     }
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| crate::switch::on("VICTORY_BATCH_PFP"))
+    *ON.get_or_init(|| std::env::var_os("VICTORY_BATCH_PFP").is_none_or(|v| v != "0"))
 }
 
 /// Since the last line: waits of the title (syncs and barrier groups) that

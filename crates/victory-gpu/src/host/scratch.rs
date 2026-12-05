@@ -236,8 +236,8 @@ pub(super) fn shared_spare_limit(limited: bool) -> u64 {
     if limited { SHARED_SPARE_MOST_LIMITED } else { SHARED_SPARE_MOST }
 }
 
-pub(super) fn shared_bucket_for(size: u64, nvidia_mode: bool) -> u64 {
-    if nvidia_mode && size > 0 && size <= SHARED_SPARE_MAX_ONE {
+pub(crate) fn shared_bucket_for(size: u64) -> u64 {
+    if size > 0 && size <= SHARED_SPARE_MAX_ONE {
         size.max(SHARED_SPARE_MIN_BUCKET).next_power_of_two()
     } else {
         size
@@ -245,7 +245,7 @@ pub(super) fn shared_bucket_for(size: u64, nvidia_mode: bool) -> u64 {
 }
 
 pub(crate) fn take_shared_buffer(host: &Host, size: u64, zero: bool) -> Option<(ID3D12Resource, *mut u8)> {
-    let alloc = shared_bucket_for(size, victory_shader::emit::nvidia_mode());
+    let alloc = shared_bucket_for(size);
     if alloc <= SHARED_SPARE_MAX_ONE
         && let Some(chunk) = SHARED_RESIDENT_SPARE.lock().unwrap_or_else(|e| e.into_inner()).take(alloc)
     {
@@ -260,7 +260,7 @@ pub(crate) fn take_shared_buffer(host: &Host, size: u64, zero: bool) -> Option<(
 }
 
 pub(crate) fn give_shared_buffer(buffer: ID3D12Resource, data: *mut u8, size: u64) {
-    let alloc = shared_bucket_for(size, victory_shader::emit::nvidia_mode());
+    let alloc = shared_bucket_for(size);
     if alloc == 0 || alloc > SHARED_SPARE_MAX_ONE || crate::residency::pressured() || crate::commit::low() {
         return;
     }

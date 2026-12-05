@@ -815,9 +815,7 @@ fn exact_spare_most(limited: bool) -> u64 {
 }
 
 fn take_exact_buffer(host: &crate::host::Host, alloc: u64, zero: bool) -> Option<(ID3D12Resource, *mut u8)> {
-    if !victory_shader::emit::nvidia_mode() {
-        return crate::host::take_shared_buffer(host, alloc, zero);
-    }
+    let alloc = crate::host::shared_bucket_for(alloc);
     if alloc <= EXACT_SPARE_MAX_ONE {
         let popped = {
             let mut spare = EXACT_SPARE.lock().unwrap_or_else(|e| e.into_inner());
@@ -841,6 +839,7 @@ fn take_exact_buffer(host: &crate::host::Host, alloc: u64, zero: bool) -> Option
 }
 
 fn give_exact_buffer(buffer: ID3D12Resource, data: *mut u8, alloc: u64) {
+    let alloc = crate::host::shared_bucket_for(alloc);
     if alloc == 0
         || alloc > EXACT_SPARE_MAX_ONE
         || crate::residency::pressured()
@@ -3560,10 +3559,7 @@ impl Drop for Shadow {
         {
             if self.mapped {
                 give_mapped_card_buffer(self.buffer.clone(), self.data, self.shared_cap);
-            } else if victory_shader::emit::nvidia_mode()
-                && !self.window
-                && self.shared_cap <= EXACT_SPARE_MAX_ONE
-            {
+            } else if !self.window && self.shared_cap <= EXACT_SPARE_MAX_ONE {
                 give_exact_buffer(self.buffer.clone(), self.data, self.shared_cap);
             } else {
                 crate::host::give_shared_buffer(self.buffer.clone(), self.data, self.shared_cap);
@@ -7862,7 +7858,11 @@ fn lookup_slow(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
         Arc::new(Shadow::placed(placed, key.0, buf_len, false, crate::inplace::tells()))
     } else {
         let _made = crate::list::thin::timed(crate::list::thin::Cost::Buffer);
-        let (buffer, data) = crate::host::take_shared_buffer(host()?, size, true)?;
+        let (buffer, data) = if !big && size <= EXACT_SPARE_MAX_ONE {
+            take_exact_buffer(host()?, size, true)?
+        } else {
+            crate::host::take_shared_buffer(host()?, size, true)?
+        };
         crate::host::name(&buffer, || format!("title buffer {:#x}+{buf_len:#x}", key.0));
         // A big one, with `cards`: shaders get a buffer in the card's own
         // memory, and the one just made is the CPU's side.

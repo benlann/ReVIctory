@@ -858,4 +858,43 @@ mod batch {   // Batch::texture_due lives here; `mod tests` is already taken at 
         assert_eq!(super::super::pillarbox((2560, 1440), (3840, 2160)), None);
         assert_eq!(super::super::pillarbox((3440, 1440), (5120, 2160)), None);
     }
+
+    #[test]
+    fn batch_ping_pong_slot_and_used_count() {
+        let cases = [
+            (0u32, (0usize, 0u32, true), 0usize),
+            (1, (1, 0, true), 1),
+            (2, (0, 1, false), 2),
+            (3, (1, 1, false), 2),
+            (31, (1, 15, false), 2),
+            (32, (2, 0, true), 2),
+            (33, (3, 0, true), 3),
+            (34, (2, 1, false), 4),
+            (64, (4, 0, true), 4),
+            (65, (5, 0, true), 5),
+        ];
+        for (idx, expected_slot, expected_used_if_total) in cases {
+            assert_eq!(super::super::batch_slot(idx, 16), expected_slot, "idx={idx}");
+            assert_eq!(
+                super::super::batch_buffers_used(idx, 16),
+                expected_used_if_total,
+                "total={idx}"
+            );
+        }
+        assert_eq!(super::super::batch_buffers_used(66, 16), 6);
+    }
+
+    #[test]
+    fn shared_bucket_for_rounds_power_of_two_on_all_gpus() {
+        assert_eq!(super::super::shared_bucket_for(0), 0);
+        assert_eq!(super::super::shared_bucket_for(4096), 65_536);
+        assert_eq!(super::super::shared_bucket_for(65_536), 65_536);
+        assert_eq!(super::super::shared_bucket_for(196_608), 262_144);
+        assert_eq!(super::super::shared_bucket_for(4 << 20), 4 << 20);
+        assert_eq!(super::super::shared_bucket_for(8 << 20), 8 << 20);
+        assert_eq!(
+            super::super::shared_bucket_for((8 << 20) + 4096),
+            (8 << 20) + 4096
+        );
+    }
 }

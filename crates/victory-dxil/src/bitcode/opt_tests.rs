@@ -1215,3 +1215,206 @@ fn simplify_cfg_contracts_empty_trampolines_and_merges_linear_chains() {
     );
     k.m.write();
 }
+
+#[test]
+fn bitcast_select_mixed_const_folds() {
+    let mut k = kit();
+    let f32t = k.m.float();
+    let (k0, k1, fzero) = (k.m.i32(0), k.m.i32(1), k.m.f32(0));
+    let raw = k.m.call(k.b, k.reads, vec![k0, k1]);
+    let cond = k.m.cmp(k.b, pred::IULT, raw, k1);
+    let as_f = k.m.cast(k.b, Cast::Bitcast, raw, f32t);
+    let sel_f = k.m.select(k.b, cond, as_f, fzero);
+    let i32t = k.m.int(32);
+    let back_i = k.m.cast(k.b, Cast::Bitcast, sel_f, i32t);
+    k.m.call(k.b, k.writes, vec![back_i, k0]);
+    k.m.terminate(k.b, Term::Ret);
+
+    k.m.optimise(ALL);
+    let has_bitcast = k.m.blocks[k.b]
+        .body
+        .iter()
+        .any(|&i| matches!(k.m.insts[i as usize].op, Op::Cast(Cast::Bitcast, _)));
+    assert!(!has_bitcast, "Bitcast(Select(c, Bitcast(raw), f32(0))) should fold without Bitcast");
+    let has_select = k.m.blocks[k.b]
+        .body
+        .iter()
+        .any(|&i| matches!(k.m.insts[i as usize].op, Op::Select(_, a, b) if a == raw && b == k0));
+    assert!(has_select, "expected folded integer Select(cond, raw, 0)");
+    k.m.write();
+}
+
+#[test]
+fn is_nan_f32_folds_for_finite_med3() {
+    // Part A: strictly bounded float (without `finite_reads`) folds to false.
+    let mut k = kit();
+    let (i32t, f32t) = (k.m.int(32), k.m.float());
+    let (k0, k1, kabs, kinf) = (k.m.i32(0), k.m.i32(1), k.m.i32(0x7FFF_FFFF), k.m.i32(0x7F80_0000));
+    let raw_int = k.m.call(k.b, k.reads, vec![k0, k1]);
+    let bounded_f = k.m.cast(k.b, Cast::UiToFp, raw_int, f32t);
+    let bits = k.m.cast(k.b, Cast::Bitcast, bounded_f, i32t);
+    let abs = k.m.bin(k.b, Bin::And, bits, kabs);
+    let is_nan = k.m.cmp(k.b, pred::IUGT, abs, kinf);
+    k.m.call(k.b, k.writes, vec![is_nan, k0]);
+    k.m.terminate(k.b, Term::Ret);
+    k.m.optimise(ALL);
+    let b_false = k.m.bool(false);
+    let folded_false = k.m.blocks[k.b].body.iter().any(|&i| {
+        matches!(&k.m.insts[i as usize].op, Op::Call(_, args) if args[0] == b_false)
+    });
+    assert!(folded_false, "strictly bounded float must fold is_nan_f32 to false");
+    k.m.write();
+
+    // Part B: data read folds under `finite_reads = true`, stays under `false`.
+    for finite_reads in [false, true] {
+        let mut m = Module::default();
+        m.finite_reads = finite_reads;
+        let (i32t, i8t, f32t, void) = (m.int(32), m.int(8), m.float(), m.void());
+        let res_ty = m.named_struct("dx.types.ResRet.f32", vec![f32t, f32t, f32t, f32t, i32t]);
+        let p_i8 = m.ptr(i8t);
+        let hty = m.named_struct("dx.types.Handle", vec![p_i8]);
+        let raw_load_ty = m.func_ty(res_ty, vec![i32t, hty, i32t, i32t, i8t, i32t]);
+        let raw_load = m.function("dx.op.rawBufferLoad.f32", raw_load_ty, Some(Attr::ReadOnly), false);
+        let write_ty = m.func_ty(void, vec![i32t, i32t]);
+        let writes = m.function("dx.op.bufferStore.i32", write_ty, Some(Attr::NoUnwind), false);
+        let h_ty = m.func_ty(hty, vec![i32t]);
+        let get_h = m.function("dx.op.createHandleFromHeap", h_ty, Some(Attr::ReadNone), false);
+        let main_ty = m.func_ty(void, vec![]);
+        m.ptr(main_ty);
+        m.function("main", main_ty, None, true);
+        let b = m.new_block();
+        let (k0, k139, m1, k4, iu, kabs, kinf) = (
+            m.i32(0),
+            m.i32(139),
+            m.i8(1),
+            m.i32(4),
+            m.undef(i32t),
+            m.i32(0x7FFF_FFFF),
+            m.i32(0x7F80_0000),
+        );
+        let h = m.call(b, get_h, vec![k0]);
+        let ret = m.call(b, raw_load, vec![k139, h, k0, iu, m1, k4]);
+        let fval = m.extract(b, ret, 0);
+        let bits = m.cast(b, Cast::Bitcast, fval, i32t);
+        let abs = m.bin(b, Bin::And, bits, kabs);
+        let is_nan = m.cmp(b, pred::IUGT, abs, kinf);
+        m.call(b, writes, vec![is_nan, k0]);
+        m.terminate(b, Term::Ret);
+        m.optimise(ALL);
+        let cmp_left = m.blocks[b]
+            .body
+            .iter()
+            .any(|&i| matches!(m.insts[i as usize].op, Op::Cmp(pred::IUGT, _, _)));
+        assert_eq!(cmp_left, !finite_reads, "finite_reads={finite_reads}");
+        m.write();
+    }
+}
+
+#[test]
+fn is_nan_f32_preserved_for_nonfinite() {
+    let mut k = kit();
+    k.m.finite_reads = true;
+    let (i32t, f32t) = (k.m.int(32), k.m.float());
+    let (k0, k1, kabs, kinf, knan_bits) = (
+        k.m.i32(0),
+        k.m.i32(1),
+        k.m.i32(0x7FFF_FFFF),
+        k.m.i32(0x7F80_0000),
+        k.m.i32(0x7FC0_0000),
+    );
+    let r1 = k.m.call(k.b, k.reads, vec![k0, k1]);
+    let r2 = k.m.call(k.b, k.reads, vec![k1, k0]);
+    let f1 = k.m.cast(k.b, Cast::UiToFp, r1, f32t);
+    let f2 = k.m.cast(k.b, Cast::UiToFp, r2, f32t);
+    // Unguarded division may produce Inf or NaN -> must NOT fold is_nan_f32.
+    let q = k.m.bin(k.b, Bin::SDiv, f1, f2);
+    let q_bits = k.m.cast(k.b, Cast::Bitcast, q, i32t);
+    let q_abs = k.m.bin(k.b, Bin::And, q_bits, kabs);
+    let q_nan = k.m.cmp(k.b, pred::IUGT, q_abs, kinf);
+    // Pure integer arithmetic that may yield NaN bit-patterns must NOT fold either.
+    let int_pat = k.m.bin(k.b, Bin::Add, r1, knan_bits);
+    let int_abs = k.m.bin(k.b, Bin::And, int_pat, kabs);
+    let int_nan = k.m.cmp(k.b, pred::IUGT, int_abs, kinf);
+    k.m.call(k.b, k.writes, vec![q_nan, int_nan]);
+    k.m.terminate(k.b, Term::Ret);
+    k.m.optimise(ALL);
+    let cmps = k.m.blocks[k.b]
+        .body
+        .iter()
+        .filter(|&&i| matches!(k.m.insts[i as usize].op, Op::Cmp(pred::IUGT, _, _)))
+        .count();
+    assert_eq!(cmps, 2, "nonfinite division and integer bit math must keep is_nan_f32 checks");
+    k.m.write();
+}
+
+#[test]
+fn is_nan_f16_folds_under_finite_reads() {
+    let mut m = Module::default();
+    m.finite_reads = true;
+    let (i32t, i16t, i8t, f32t, f16t, void) = (
+        m.int(32),
+        m.int(16),
+        m.int(8),
+        m.float(),
+        m.half(),
+        m.void(),
+    );
+    let res_ty = m.named_struct("dx.types.ResRet.f32", vec![f32t, f32t, f32t, f32t, i32t]);
+    let p_i8 = m.ptr(i8t);
+    let hty = m.named_struct("dx.types.Handle", vec![p_i8]);
+    let raw_load_ty = m.func_ty(res_ty, vec![i32t, hty, i32t, i32t, i8t, i32t]);
+    let raw_load = m.function("dx.op.rawBufferLoad.f32", raw_load_ty, Some(Attr::ReadOnly), false);
+    let cvt_ty = m.func_ty(i32t, vec![i32t, f32t]);
+    let cvt_f16 = m.function("dx.op.legacyF32ToF16", cvt_ty, Some(Attr::ReadNone), false);
+    let h_ty = m.func_ty(hty, vec![i32t]);
+    let get_h = m.function("dx.op.createHandleFromHeap", h_ty, Some(Attr::ReadNone), false);
+    let write_ty = m.func_ty(void, vec![i32t, i32t]);
+    let writes = m.function("dx.op.bufferStore.i32", write_ty, Some(Attr::NoUnwind), false);
+    let main_ty = m.func_ty(void, vec![]);
+    m.ptr(main_ty);
+    m.function("main", main_ty, None, true);
+    let b = m.new_block();
+    let (k0, k130, k139, m1, k4, iu) = (
+        m.i32(0),
+        m.i32(130),
+        m.i32(139),
+        m.i8(1),
+        m.i32(4),
+        m.undef(i32t),
+    );
+    let (k16_mask, k16_inf) = (m.int_const(i16t, 0x7FFF), m.int_const(i16t, 0x7C00));
+    let h = m.call(b, get_h, vec![k0]);
+    let ret = m.call(b, raw_load, vec![k139, h, k0, iu, m1, k4]);
+    let f0 = m.extract(b, ret, 0);
+    let i0 = m.cast(b, Cast::Bitcast, f0, i32t);
+    let t0 = m.cast(b, Cast::Trunc, i0, i16t);
+    let h0 = m.cast(b, Cast::Bitcast, t0, f16t);
+    let bits_fin = m.cast(b, Cast::Bitcast, h0, i16t);
+    let abs_fin = m.bin(b, Bin::And, bits_fin, k16_mask);
+    let nan_fin = m.cmp(b, pred::IUGT, abs_fin, k16_inf);
+
+    // Nonfinite f32 division converted via legacyF32ToF16 must stay un-folded.
+    let ret1 = m.call(b, raw_load, vec![k139, h, k4, iu, m1, k4]);
+    let f1 = m.extract(b, ret1, 0);
+    let div = m.bin(b, Bin::SDiv, f0, f1);
+    let pk = m.call(b, cvt_f16, vec![k130, div]);
+    let t_bad = m.cast(b, Cast::Trunc, pk, i16t);
+    let h_bad = m.cast(b, Cast::Bitcast, t_bad, f16t);
+    let bits_bad = m.cast(b, Cast::Bitcast, h_bad, i16t);
+    let abs_bad = m.bin(b, Bin::And, bits_bad, k16_mask);
+    let nan_bad = m.cmp(b, pred::IUGT, abs_bad, k16_inf);
+
+    let z_fin = m.cast(b, Cast::ZExt, nan_fin, i32t);
+    let z_bad = m.cast(b, Cast::ZExt, nan_bad, i32t);
+    m.call(b, writes, vec![z_fin, z_bad]);
+    m.terminate(b, Term::Ret);
+
+    m.optimise(ALL);
+    let cmps = m.blocks[b]
+        .body
+        .iter()
+        .filter(|&&i| matches!(m.insts[i as usize].op, Op::Cmp(pred::IUGT, _, _)))
+        .count();
+    assert_eq!(cmps, 1, "only the nonfinite-derived is_nan_f16 check must remain");
+    m.write();
+}

@@ -601,6 +601,74 @@ impl<'a> Lower<'a> {
         self.s.m.cmp(c, pred::IUGT, abs, inf)
     }
 
+    /// Whether a native 16-bit `half` value is NaN, tested in 16-bit integer
+    /// arithmetic.
+    pub(super) fn is_nan_f16(&mut self, h: V) -> V {
+        let c = self.cur;
+        let i16t = self.s.i16_ty();
+        let bits = self.s.m.cast(c, Cast::Bitcast, h, i16t);
+        let mask = self.s.m.int_const(i16t, 0x7FFF);
+        let abs = self.s.m.bin(c, Bin::And, bits, mask);
+        let inf = self.s.m.int_const(i16t, 0x7C00);
+        self.s.m.cmp(c, pred::IUGT, abs, inf)
+    }
+
+    /// Decodes IEEE-754 binary16 bits into `f32` for constant ordering checks.
+    fn f16_bits_to_f32(bits: u16) -> f32 {
+        let sign = u32::from(bits >> 15) << 31;
+        let exp = (bits >> 10) & 0x1F;
+        let mant = bits & 0x3FF;
+        let f32_bits = match exp {
+            0 if mant == 0 => sign,
+            0 => {
+                let mut m = u32::from(mant);
+                let mut e = 127 - 14;
+                while (m & 0x400) == 0 {
+                    m <<= 1;
+                    e -= 1;
+                }
+                sign | (e << 23) | ((m & 0x3FF) << 13)
+            }
+            0x1F => sign | (0xFF << 23) | (u32::from(mant) << 13),
+            _ => sign | ((u32::from(exp) + 112) << 23) | (u32::from(mant) << 13),
+        };
+        f32::from_bits(f32_bits)
+    }
+
+    /// Native 16-bit `half` median of three (`v_med3_f16`).
+    pub(super) fn med3_f16(&mut self, a: V, b: V, third: V) -> V {
+        let c = self.cur;
+        if host_rdna() & super::super::rdna::MED3 != 0 {
+            let k = [a, b, third].map(|x| self.s.m.half_k(x).map(Self::f16_bits_to_f32));
+            let ordered = match k {
+                [None, Some(x), Some(y)] => Some((a, b, third, x, y)),
+                [Some(x), None, Some(y)] => Some((b, a, third, x, y)),
+                [Some(x), Some(y), None] => Some((third, a, b, x, y)),
+                _ => None,
+            };
+            if let Some((v, p, q, x, y)) = ordered
+                && !x.is_nan()
+                && !y.is_nan()
+                && x != y
+            {
+                let (low, high) = if x < y { (p, q) } else { (q, p) };
+                let t = self.binary_f16(35, v, low);
+                return self.binary_f16(36, t, high);
+            }
+        }
+        let lo = self.binary_f16(36, a, b);
+        let hi = self.binary_f16(35, a, b);
+        let t = self.binary_f16(36, hi, third);
+        let median = self.binary_f16(35, lo, t);
+        let least = self.binary_f16(36, lo, third);
+        let nan_a = self.is_nan_f16(a);
+        let nan_b = self.is_nan_f16(b);
+        let nan_3 = self.is_nan_f16(third);
+        let nan_ab = self.s.m.bin(c, Bin::Or, nan_a, nan_b);
+        let nan = self.s.m.bin(c, Bin::Or, nan_ab, nan_3);
+        self.s.m.select(c, nan, least, median)
+    }
+
     /// The median of three. With a NaN among them the hardware gives the
     /// minimum of the three instead (the host's minimum skips NaNs, so that
     /// is the smallest number among them).

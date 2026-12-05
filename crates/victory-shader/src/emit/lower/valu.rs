@@ -1840,7 +1840,7 @@ impl Lower<'_> {
                 };
                 return finish_f16(self, r);
             }
-            if float3.contains(&name) && name != "v_med3_f16" {
+            if float3.contains(&name) {
                 let (a, b) = (self.half_src_f16(inst, 0)?, self.half_src_f16(inst, 1)?);
                 let acc = if matches!(name, "v_fmac_f16" | "v_mac_f16") {
                     let Some(Operand::Vector { reg, .. }) = v.dst else {
@@ -1853,6 +1853,7 @@ impl Lower<'_> {
                 };
                 let r = match name {
                     "v_fma_f16" | "v_fmac_f16" | "v_mad_f16" | "v_mac_f16" => self.fmad_f16(a, b, acc),
+                    "v_med3_f16" => self.med3_f16(a, b, acc),
                     "v_max3_f16" => {
                         let t = self.max_min_f16(true, a, b);
                         self.max_min_f16(true, t, acc)

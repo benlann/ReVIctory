@@ -1916,6 +1916,9 @@ impl<'a> Lower<'a> {
     }
 
     fn run(mut self, counted: bool) -> Result<Lowered, Stop> {
+        if host_rdna() & super::rdna::LEGACY != 0 && legacy_mul_form() == LegacyMul::Data {
+            self.s.m.finite_reads = true;
+        }
         let p = self.x.p;
         if counted {
             // Before anything else, so that wave counts, reads of the first

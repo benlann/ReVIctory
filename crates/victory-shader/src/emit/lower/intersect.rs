@@ -346,6 +346,9 @@ impl<'a> Lower<'a> {
                 139,
                 &[vas, va_off, iu, both, align],
             );
+            if let V::Inst(id) = loaded {
+                self.s.m.pure_reads.insert(id);
+            }
             let f_lo = self.s.m.extract(cache_miss_block, loaded, 0);
             let miss_va_lo = self.as_int(f_lo);
             let f_hi = self.s.m.extract(cache_miss_block, loaded, 1);
@@ -381,6 +384,9 @@ impl<'a> Lower<'a> {
                 139,
                 &[vas, va_off, iu, both, align],
             );
+            if let V::Inst(id) = loaded {
+                self.s.m.pure_reads.insert(id);
+            }
             let f_lo = self.s.m.extract(lc, loaded, 0);
             let va_lo = self.as_int(f_lo);
             let f_hi = self.s.m.extract(lc, loaded, 1);

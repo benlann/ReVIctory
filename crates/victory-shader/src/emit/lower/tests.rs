@@ -696,3 +696,87 @@ fn small_floats_widen_as_halves() {
     // A 16-bit float is a half already, sign included.
     assert_eq!(half(0xBC00 << half_shift(16)), -1.0);
 }
+
+#[test]
+fn native_fp16_med3_lowers_and_validates() {
+    use super::super::validator::Validator;
+    let was_fp16 = super::TEST_NATIVE_FP16.replace(Some(true));
+    // v_med3_f16 v0, v1, v2, v3 (VOP3 opcode 0x357)
+    let mut words = vec![
+        0xBE85_0380, // s_mov_b32 s5, 0
+        0xF408_0202, // s_load_dwordx4 s[8:11], s[4:5], 0
+        0xFA00_0000,
+    ];
+    words.extend((0..3u32).map(|i| 0x7E00_0200 | (i + 1) << 17 | i));
+    words.extend_from_slice(&[
+        0xD400_0000 | (0x357 << 16),
+        257 | (258 << 9) | (259 << 18),
+        0xE070_0000, // buffer_store_dword v0, off, s[8:11], 0
+        0x8002_0000,
+        S_ENDPGM,
+    ]);
+    let constants = RootParam {
+        sgprs: 4,
+        ..root(RootType::Constants, 0, 0)
+    };
+    let buffer = UsedResource {
+        kind: ResourceType::Uav,
+        root: RootType::Table,
+        table_offset_dwords: 0,
+        lower_bound: 0,
+        stride: 0,
+        dwords: 4,
+        user_data: 4,
+        slot: 1,
+    };
+    for rdna in [None, Some(super::super::rdna::MED3)] {
+        let was = super::TEST_RDNA.replace(rdna);
+        let mut s = lower_with(
+            &words,
+            vec![constants.clone(), root(RootType::Table, 4, 1)],
+            vec![buffer.clone()],
+        )
+        .expect("native fp16 v_med3_f16 lowers");
+        super::TEST_RDNA.set(was);
+        if let Some(mut v) = Validator::default_path().and_then(|p| Validator::load(Some(&p)).ok())
+        {
+            v.validate(&mut s.dxil).expect("native fp16 v_med3_f16 DXIL validates");
+        }
+    }
+    super::TEST_NATIVE_FP16.set(was_fp16);
+}
+
+#[test]
+fn image_gather4_l_o_lowers_and_validates() {
+    use super::super::validator::Validator;
+    // Load 2D texture s[8:15] from table s0, sampler s[16:19] from table s1,
+    // UAV s[20:23] from table s0+0x40; run image_gather4_l_o v[4:7], v[0:3],
+    // s[8:15], s[16:19] dmask:0x1 dim:SQ_RSRC_IMG_2D; store v4 to UAV.
+    let gather_w0 = (0x3C << 26) | ((0x054 & 0x7F) << 18) | (1 << 8) | (1 << 3);
+    let gather_w1 = (4 << 8) | ((8 >> 2) << 16) | ((16 >> 2) << 21);
+    let words = [
+        0xBE84_0300, // s_mov_b32 s4, s0
+        0xBE85_0380, // s_mov_b32 s5, 0
+        0xBE86_0301, // s_mov_b32 s6, s1
+        0xBE87_0380, // s_mov_b32 s7, 0
+        0xF40C_0202,
+        0xFA00_0000, // s_load_dwordx8 s[8:15], s[4:5], null
+        0xF408_0403,
+        0xFA00_0000, // s_load_dwordx4 s[16:19], s[6:7], null
+        0xF408_0502,
+        0xFA00_0040, // s_load_dwordx4 s[20:23], s[4:5], 0x40
+        0x7E02_0280, // v_mov_b32 v1, 0
+        0x7E04_0280, // v_mov_b32 v2, 0
+        0x7E06_0280, // v_mov_b32 v3, 0
+        gather_w0,
+        gather_w1,
+        0xE070_0000, // buffer_store_dword v4, off, s[20:23], 0
+        0x8005_0400,
+        S_ENDPGM,
+    ];
+    let (layout, used) = texture_and_uav_tables();
+    let mut s = lower_with(&words, layout, used).expect("image_gather4_l_o lowers");
+    if let Some(mut v) = Validator::default_path().and_then(|p| Validator::load(Some(&p)).ok()) {
+        v.validate(&mut s.dxil).expect("image_gather4_l_o DXIL validates");
+    }
+}

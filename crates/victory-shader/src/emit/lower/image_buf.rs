@@ -1075,23 +1075,29 @@ impl<'a> Lower<'a> {
                             .s
                             .op(c, "getDimensions", Attr::ReadOnly, dims, 72, &[h, mip]);
                         let half = self.s.m.f32(0.5f32.to_bits());
-                        let one = self.s.m.f32(1.0f32.to_bits());
+                        let neg64 = self.s.m.f32((-64.0f32).to_bits());
+                        let pos65k = self.s.m.f32(65536.0f32.to_bits());
+                        let zero_i = self.s.m.i32(0);
+                        let one_i = self.s.m.i32(1);
                         let (mut lo, mut hi) = ([iu; 2], [iu; 2]);
                         for k in 0..2 {
-                            let n = self.s.m.extract(c, d, k as u32);
-                            let n = self.s.m.cast(c, Cast::UiToFp, n, f32t);
-                            let last = self.s.m.bin(c, Bin::Sub, n, one);
-                            let t = self.s.m.bin(c, Bin::Mul, cs[k], n);
+                            let n_i = self.s.m.extract(c, d, k as u32);
+                            let n_f = self.s.m.cast(c, Cast::UiToFp, n_i, f32t);
+                            let t = self.s.m.bin(c, Bin::Mul, cs[k], n_f);
                             let t = self.s.m.bin(c, Bin::Sub, t, half);
-                            let first = self.unary(27, t); // round down
-                            // The offset word's field (0 without one).
-                            let by = self.s.m.cast(c, Cast::SiToFp, os[k], f32t);
-                            let first = self.s.m.bin(c, Bin::Add, first, by);
-                            let next = self.s.m.bin(c, Bin::Add, first, one);
-                            for (slot, x) in [(&mut lo[k], first), (&mut hi[k], next)] {
-                                let x = self.binary(35, x, zero); // maximum
-                                let x = self.binary(36, x, last); // minimum
-                                *slot = self.s.m.cast(c, Cast::FpToSi, x, i32t);
+                            let base_f = self.unary(27, t); // round down (floor)
+                            // Pre-clamp to [-64, 65536] before FpToSi: exact for all 6-bit signed
+                            // offsets in [-32, 31], all D3D12 texture sizes <= 16384, NaN (-> 0),
+                            // and +-Inf; CSE'd across all 4 offset gathers of a 4x4 HZB block.
+                            let base_f = self.binary(35, base_f, neg64);
+                            let base_f = self.binary(36, base_f, pos65k);
+                            let base_i = self.s.m.cast(c, Cast::FpToSi, base_f, i32t);
+                            let last_i = self.s.m.bin(c, Bin::Sub, n_i, one_i);
+                            let first_i = self.s.m.bin(c, Bin::Add, base_i, os[k]);
+                            let next_i = self.s.m.bin(c, Bin::Add, first_i, one_i);
+                            for (slot, x) in [(&mut lo[k], first_i), (&mut hi[k], next_i)] {
+                                let x = self.s.op(c, "binary.i32", Attr::ReadNone, i32t, 37, &[x, zero_i]); // IMax
+                                *slot = self.s.op(c, "binary.i32", Attr::ReadNone, i32t, 38, &[x, last_i]); // IMin
                             }
                         }
                         let ch = dmask.trailing_zeros();

@@ -76,6 +76,9 @@
 
 use crate::frame_rate::Patched;
 
+#[cfg(any(windows, test))]
+mod ui_plane;
+
 /// Stock modes left untouched when slot 1 (`1664x936`) is repurposed for a
 /// custom or ultrawide resolution.
 const KEPT_STOCK_MODES: [(u32, u32); 4] = [(1280, 720), (1920, 1080), (2560, 1440), (3840, 2160)];
@@ -1034,9 +1037,34 @@ pub unsafe fn apply_asked(base: usize, size: usize, allow_upscaler_override: boo
     let mut asked: Vec<(&Site, Vec<u8>, String)> = Vec::new();
     let mut patch_aspect = asked_ultrawide();
     if let Some((w, h)) = asked_output() {
-        asked.push((&OUTPUT, output_code(w, h), format!("{w}x{h}")));
-        if (w, h) != (3840, 2160) {
-            asked.push((&POOL_CHECK, pool_check_code(), format!("{w}x{h}")));
+        let split_code = (!own_interface
+            && ui_plane::requested(
+                (w, h),
+                std::env::var_os("VICTORY_UI_PLANE").as_deref(),
+                std::env::var_os("VICTORY_UI_PLANE_720").as_deref(),
+                std::env::var_os("VICTORY_PLANES").as_deref(),
+            ))
+        .then(|| ui_plane::output_code(w, h))
+        .flatten()
+        .filter(|_| {
+            // SAFETY: caller guarantees the image of `size` bytes at `base` is mapped.
+            unsafe {
+                [&OUTPUT, &POOL_CHECK, &POOL_SIZE]
+                    .iter()
+                    .all(|site| matches(base, size, site) == Patched::Done)
+            }
+        });
+        let split_ui = split_code.is_some();
+        if let Some(code) = split_code {
+            let value = format!("{w}x{h} scene, 3840x2160 interface");
+            asked.push((&POOL_CHECK, pool_check_code(), value.clone()));
+            asked.push((&POOL_SIZE, pool_size_code(ui_plane::SPLIT_POOL_BYTES), value.clone()));
+            asked.push((&OUTPUT, code, value));
+        } else {
+            asked.push((&OUTPUT, output_code(w, h), format!("{w}x{h}")));
+            if (w, h) != (3840, 2160) {
+                asked.push((&POOL_CHECK, pool_check_code(), format!("{w}x{h}")));
+            }
         }
         let pixels = u64::from(w) * u64::from(h);
         if pixels > 3840u64 * 2160u64 {
@@ -1057,7 +1085,7 @@ pub unsafe fn apply_asked(base: usize, size: usize, allow_upscaler_override: boo
         if is_non_16_9(w, h) {
             patch_aspect = true;
         }
-        let root_scale = if own_interface { None } else { ui_root_scale_for(Some(h)) };
+        let root_scale = if own_interface || split_ui { None } else { ui_root_scale_for(Some(h)) };
         if let Some(rs) = root_scale {
             let (rw, rh) = ((w as f32 * rs).round() as u32 & !1, (h as f32 * rs).round() as u32 & !1);
             asked.push((&UI_ROOT_SITE, ui_root_code(rw, rh), format!("{rw}x{rh}")));
@@ -1066,7 +1094,7 @@ pub unsafe fn apply_asked(base: usize, size: usize, allow_upscaler_override: boo
             asked.push((&MAP_SIZE_CHECK, vec![0xff, 0x50, 0x18], "output-size slot".into()));
         }
         let map_own_interface = own_interface;
-        let own_interface = own_interface || root_scale.is_some();
+        let own_interface = own_interface || split_ui || root_scale.is_some();
         if !own_interface
             && let Some(ui_scale) = ui_scale_for_output(w, h)
         {
@@ -1092,7 +1120,7 @@ pub unsafe fn apply_asked(base: usize, size: usize, allow_upscaler_override: boo
                 tracing::warn!("resolution: skipping UI scale patches (one or more fwui root sites differ)");
             }
         }
-        if !map_own_interface
+        if !map_own_interface && !split_ui
             && let Some((inv_scale, off_x, off_y)) = map_cursor_ui_transform(w, h)
         {
             // SAFETY: caller guarantees the image of `size` bytes at `base` is mapped.

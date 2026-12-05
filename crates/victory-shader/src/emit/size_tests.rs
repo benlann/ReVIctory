@@ -14,7 +14,7 @@ use crate::{ShaderError, io, ir, resource, structure};
 /// Lowers a wave32 compute program of one thread with the table of views at
 /// s0 and the view heap at s1; `srv`: the dwords and the stride of the used
 /// resource at the table's first entry (the third is a raw UAV).
-fn build(words: &[u32], srv: (u8, u32)) -> Result<HostShader, ShaderError> {
+fn lower_words(words: &[u32], srv: (u8, u32)) -> Result<lower::Lowered, ShaderError> {
     let param = |root, user_data| RootParam {
         root,
         table_offset_dwords: 0,
@@ -52,7 +52,7 @@ fn build(words: &[u32], srv: (u8, u32)) -> Result<HostShader, ShaderError> {
     let st = structure::structure(&p)?;
     let res = resource::track(&p, &native.layout, native.stage, Some(&st))?;
     let io = io::raise(&p, &native)?;
-    let lowered = lower::lower(&lower::Parts {
+    lower::lower(&lower::Parts {
         native: &native,
         p: &p,
         st: &st,
@@ -62,7 +62,12 @@ fn build(words: &[u32], srv: (u8, u32)) -> Result<HostShader, ShaderError> {
         outputs: Vec::new(),
         prims: Vec::new(),
         mesh_stride: 0,
-    })?;
+    })
+}
+
+/// [`lower_words`], wrapped as a host shader.
+fn build(words: &[u32], srv: (u8, u32)) -> Result<HostShader, ShaderError> {
+    let lowered = lower_words(words, srv)?;
     let shader = HostShader {
         stage: HwStage::Cs,
         dxil: lowered.dxil,
@@ -231,6 +236,23 @@ fn the_record_count_of_a_structured_buffer_read_by_index() {
     for (label, got) in run(&shader, &views) {
         assert_eq!(got[..2], [3, 77], "{label}");
     }
+}
+
+/// The host's per-view tables (`SLOT_STRIDES`, `VIEW_SIZES`) are immutable
+/// for the whole shader invocation, so the lowering marks the `rawBufferLoad`
+/// of them in `Lower::slot_dword` as a pure read: the optimiser may then CSE
+/// it across stores and barriers instead of re-issuing the table load.
+#[test]
+fn the_host_table_loads_are_marked_pure_reads() {
+    if !super::size_from_table() {
+        return;
+    }
+    let lowered = lower_words(&[TABLE, COUNT, STORE].concat(), (4, 16)).expect("translates");
+    assert!(
+        lowered.pure_reads >= 1,
+        "the VIEW_SIZES load is a pure read (got {})",
+        lowered.pure_reads
+    );
 }
 
 /// An upscaler counts its groups in a texture with atomics and sets the

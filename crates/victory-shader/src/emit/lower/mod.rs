@@ -123,6 +123,9 @@ pub(crate) struct Lowered {
     pub wave_ops: bool,
     #[cfg(test)]
     pub early_depth: bool,
+    /// Raw buffer loads the lowering marked pure (`Module::pure_reads`).
+    #[cfg(test)]
+    pub pure_reads: u32,
 }
 
 pub(crate) struct Parts<'a> {
@@ -2061,6 +2064,8 @@ impl<'a> Lower<'a> {
             wave_ops: self.s.flags & flags::WAVE_OPS != 0,
             #[cfg(test)]
             early_depth: self.s.flags & flags::EARLY_DEPTH != 0,
+            #[cfg(test)]
+            pure_reads: self.s.m.pure_reads.len() as u32,
             dxil: self.s.finish(),
             user_data,
             samplers: self.samplers,

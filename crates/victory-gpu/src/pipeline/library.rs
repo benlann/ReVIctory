@@ -23,6 +23,20 @@
 //! still being loaded 46 s into the opening cutscene.
 //! `VICTORY_LIBRARY_LOCK=1`: one call at a time, as before.
 //!
+//! The library belongs to one translator build. Its entries are named by the
+//! code the translator produced, so after a change of the translator (its
+//! version, or a switch that changes the translation) none of them can be
+//! found again, while every load from the stale library still costs the
+//! driver work: stale libraries can stretch preloads to ~80 minutes against
+//! ~10 from empty (MiniVI's measurement). Beside each library file the
+//! translator's [`crate::shader_cache`] build key is kept
+//! ([`translator_name`]), written with every replacement; a library whose key
+//! differs (or that predates the key file) is not loaded: an empty library is
+//! started, and its first save replaces the stale one.
+//! `VICTORY_LIBRARY_KEEP_OLD=1` loads it anyway, as before.
+//! Ported from MiniVI PR #421 (GPL-3.0), which took it from
+//! `TrustNo1/Darner` commit `34b0ba7` (#188, GPL-3.0).
+//!
 //! The library's file is mapped, not read into memory ([`Blob`]): the host
 //! keeps pointing into the bytes it was made from for as long as it lives,
 //! and read into a buffer they were 1,352 MB of the process's own memory
@@ -307,6 +321,72 @@ fn current_adapter_ids() -> Option<(u32, u32)> {
 fn active_names() -> &'static (String, String, String) {
     static NAMES: OnceLock<(String, String, String)> = OnceLock::new();
     NAMES.get_or_init(|| library_names(victory_shader::emit::nvidia_mode(), current_adapter_ids()))
+}
+
+/// The file beside the library file `file` naming the translator build that
+/// wrote it (`host-pipelines.bin` -> `host-pipelines.translator`).
+fn translator_name(file: &str) -> String {
+    format!("{}.translator", file.strip_suffix(".bin").unwrap_or(file))
+}
+
+/// The build key of the translator now ([`crate::shader_cache`]'s translation
+/// key: its version or sources, the switches that pick the form of a program,
+/// and what the host can do). The host is probed first, as the shader cache
+/// does; `library()` has the host made already.
+fn translator_id() -> &'static str {
+    static ID: OnceLock<String> = OnceLock::new();
+    ID.get_or_init(crate::shader_cache::translation_hex).as_str()
+}
+
+/// `VICTORY_LIBRARY_KEEP_OLD=1`: load a library another translator wrote, as
+/// before this guard (its entries are still never found; only the load cost
+/// comes back).
+fn keep_old() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_LIBRARY_KEEP_OLD").is_some_and(|v| v == "1"))
+}
+
+/// Whether the library `(file, next)` in `dir` was written by another build's
+/// translator (or by a build before the translator file). A library with no
+/// file at all is nobody's, so not another build's.
+fn made_by_another_build(dir: &std::path::Path, file: &str, next: &str) -> bool {
+    made_by_another_build_with(dir, keep_old(), translator_id(), file, next)
+}
+
+/// [`made_by_another_build`], with the environment and the translator named
+/// (for the tests).
+fn made_by_another_build_with(
+    dir: &std::path::Path,
+    keep_old: bool,
+    ours: &str,
+    file: &str,
+    next: &str,
+) -> bool {
+    if keep_old {
+        return false;
+    }
+    let pending = dir.join(next);
+    if !dir.join(file).exists() && !pending.exists() {
+        return false;
+    }
+    let theirs = std::fs::read_to_string(dir.join(translator_name(file))).unwrap_or_default();
+    theirs.trim() != ours.trim()
+}
+
+/// The library in `dir` to load: [`Blob::of_names`], unless another build's
+/// translator wrote it, in which case an empty one is started (with a log line,
+/// once per library file) and the first save replaces the stale one.
+fn blob_to_load(dir: &std::path::Path, file: &str, next: &str, fallback_legacy: bool) -> (Blob, bool) {
+    if made_by_another_build(dir, file, next) {
+        tracing::info!(
+            path = %dir.display(),
+            file,
+            "host pipeline library made by another build's translator: starting an empty one \
+             (VICTORY_LIBRARY_KEEP_OLD=1 keeps it)"
+        );
+        return (Blob::None, false);
+    }
+    Blob::of_names(dir, file, next, fallback_legacy)
 }
 
 impl Blob {
@@ -719,10 +799,10 @@ fn library() -> Option<&'static Library> {
             let fallback_legacy = victory_shader::emit::nvidia_mode();
             let (base_blob, migrated) = DIR
                 .get()
-                .map_or((Blob::None, false), |d| Blob::of_names(d, file_name, next_name, fallback_legacy));
+                .map_or((Blob::None, false), |d| blob_to_load(d, file_name, next_name, fallback_legacy));
             let delta_blob = DIR
                 .get()
-                .map_or(Blob::None, |d| Blob::of_names(d, &delta_file, &delta_next, false).0);
+                .map_or(Blob::None, |d| blob_to_load(d, &delta_file, &delta_next, false).0);
             let library = open(&device, base_blob, delta_blob, migrated);
             if let Some(lib) = &library
                 && migrated
@@ -994,6 +1074,15 @@ pub(crate) fn save(now: bool) {
     let used: Vec<String> = used().iter().flatten().cloned().collect();
     let library_written = if bytes > 0 { replace_library_names(dir, &tmp, save_file, save_next) } else { Ok(()) };
     if bytes > 0 && library_written.is_ok() {
+        // The translator that wrote it ([`made_by_another_build`]): written with
+        // every replacement, and a failure only costs the next start an empty
+        // library.
+        if let Err(e) = write_atomically(&dir.join(translator_name(save_file)), translator_id().as_bytes()) {
+            tracing::warn!(
+                error = %e,
+                "the pipeline library's translator file was not written; the next start starts an empty library"
+            );
+        }
         // In place unless the system refused and the new one waits beside it.
         let in_place = !dir.join(save_next).exists();
         if in_place && library.base.is_none() && VIEW[0].load(Ordering::Relaxed) != 0 {
@@ -1049,9 +1138,25 @@ fn serialise(library: &ID3D12PipelineLibrary1, tmp: &std::path::Path, size: usiz
 /// the mapping goes on reading the old one for as long as a handle on it
 /// is open ([`holds`]; with none, only the pages in memory at that moment
 /// stay: the rest read as zeros). Where a system refuses, the new library
-/// is left beside it as [`NEXT_FILE`] for the next start.
-fn replace_library_names(dir: &std::path::Path, tmp: &std::path::Path, file_name: &str, next_name: &str) -> std::io::Result<()> {
-    std::fs::rename(tmp, dir.join(file_name)).or_else(|_| std::fs::rename(tmp, dir.join(next_name)))
+/// is left beside it as the next file for the next start.
+///
+/// A next file already there takes precedence over the library's file at the
+/// next start ([`Blob::of_names`] renames it first), so the new library is
+/// renamed over it then, not over the library's file: otherwise the older
+/// pending one would replace it at the next start and the newest save would
+/// be lost.
+fn replace_library_names(
+    dir: &std::path::Path,
+    tmp: &std::path::Path,
+    file_name: &str,
+    next_name: &str,
+) -> std::io::Result<()> {
+    let next = dir.join(next_name);
+    if !next.try_exists()? && std::fs::rename(tmp, dir.join(file_name)).is_ok() {
+        Ok(())
+    } else {
+        std::fs::rename(tmp, &next)
+    }
 }
 
 #[cfg(test)]
@@ -1400,6 +1505,60 @@ mod tests {
         // Changed bytes replace the file.
         write_atomically(&target, b"gamma").unwrap();
         assert_eq!(std::fs::read(&target).unwrap(), b"gamma");
+    }
+
+    #[test]
+    fn a_library_from_another_builds_translator_is_not_loaded() {
+        let dir = tempfile::tempdir().unwrap();
+        let ours = "translator 1";
+        // No library: nothing to leave out.
+        assert!(!made_by_another_build_with(dir.path(), false, ours, LIBRARY_FILE, NEXT_FILE));
+        // A library from a build before the translator file.
+        std::fs::write(dir.path().join(LIBRARY_FILE), b"old").unwrap();
+        assert!(made_by_another_build_with(dir.path(), false, ours, LIBRARY_FILE, NEXT_FILE));
+        // Opting in with VICTORY_LIBRARY_KEEP_OLD=1 keeps loading it.
+        assert!(!made_by_another_build_with(dir.path(), true, ours, LIBRARY_FILE, NEXT_FILE));
+        // Another translator.
+        std::fs::write(dir.path().join(translator_name(LIBRARY_FILE)), b"translator 0").unwrap();
+        assert!(made_by_another_build_with(dir.path(), false, ours, LIBRARY_FILE, NEXT_FILE));
+        // Ours.
+        std::fs::write(dir.path().join(translator_name(LIBRARY_FILE)), ours.as_bytes()).unwrap();
+        assert!(!made_by_another_build_with(dir.path(), false, ours, LIBRARY_FILE, NEXT_FILE));
+        // A pending save alone has no translator file beside it: taken for
+        // another build's.
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join(NEXT_FILE), b"pending-old").unwrap();
+        assert!(made_by_another_build_with(dir.path(), false, ours, LIBRARY_FILE, NEXT_FILE));
+        // The adapter-keyed and delta libraries get their own translator files.
+        assert_eq!(
+            translator_name("host-pipelines-10de-2783.bin"),
+            "host-pipelines-10de-2783.translator"
+        );
+        assert_eq!(translator_name("host-pipelines-delta.bin"), "host-pipelines-delta.translator");
+    }
+
+    #[test]
+    fn a_pending_library_is_superseded_not_lost() {
+        let dir = tempfile::tempdir().unwrap();
+        let ours = "translator 1";
+        // A save left a pending library; its translator file says ours.
+        std::fs::write(dir.path().join(NEXT_FILE), b"pending-old").unwrap();
+        write_atomically(&dir.path().join(translator_name(LIBRARY_FILE)), ours.as_bytes()).unwrap();
+        assert!(!made_by_another_build_with(dir.path(), false, ours, LIBRARY_FILE, NEXT_FILE));
+        // A save now: with the pending file there, the new library takes its
+        // place, not the library's own file (the pending one would be renamed
+        // over the library's file first at the next start, losing this save).
+        let tmp = dir.path().join("test.tmp");
+        std::fs::write(&tmp, b"pending-new").unwrap();
+        replace_library(dir.path(), &tmp).unwrap();
+        assert_eq!(std::fs::read(dir.path().join(NEXT_FILE)).unwrap(), b"pending-new");
+        assert!(!dir.path().join(LIBRARY_FILE).exists());
+        // The next start promotes it and finds the translator's own file.
+        let (blob, migrated) = Blob::of_names(dir.path(), LIBRARY_FILE, NEXT_FILE, false);
+        assert_eq!(blob.bytes(), b"pending-new");
+        assert!(!migrated);
+        assert!(!dir.path().join(NEXT_FILE).exists());
+        assert!(!made_by_another_build_with(dir.path(), false, ours, LIBRARY_FILE, NEXT_FILE));
     }
 
     #[test]

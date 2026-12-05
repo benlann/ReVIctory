@@ -369,7 +369,9 @@ Both **AMD FidelityFX SDK 2.4.0** (FSR 4 / FSR 3.1) and **NVIDIA Streamline SDK 
 2. Try `-NoSoftPages`.
 3. Delete `%LOCALAPPDATA%\revictory\overlay.txt` to clear saved menu overrides.
 4. Clearing the shader cache is **not** needed — caches are versioned by translator &
-   settings hash automatically.
+   settings hash automatically. The host pipeline library is checked against the same
+   translator key: one written by another build starts empty (that run precompiles), and
+   `VICTORY_LIBRARY_KEEP_OLD=1` loads it anyway if you would rather avoid the recompile.
 
 **Diagnostics (`diag` build):**
 - **Glitch markers:** `-Log -More @{ VICTORY_PANEL_LOG = '1'; VICTORY_LOG = 'warn,victory_gpu::perf=info' }`

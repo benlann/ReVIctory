@@ -656,8 +656,11 @@ pub fn run(
         unsafe { victory_loader::glass_ssr::apply_asked(image.base(), size) };
         // Opt-in PC ray-tracing GI preset tuning (VICTORY_RT_PRESET=balanced|performance).
         unsafe { victory_loader::rt_preset::apply_asked(image.base(), size) };
-        // Opt-in persistent LOD and culling overrides (VICTORY_LOD_SCALE,
-        // VICTORY_SMALL_CULL, VICTORY_VEHICLE_LOD_BIAS; each off without it).
+        // Opt-in persistent LOD, culling and RAGE 9 quality overrides
+        // (VICTORY_LOD_SCALE, VICTORY_SMALL_CULL, VICTORY_VEHICLE_LOD_BIAS,
+        // VICTORY_LOW_SHADOWS, VICTORY_SHADOW_CASCADES, VICTORY_SHADOW_DIST,
+        // VICTORY_LOW_VOLUMETRIC, VICTORY_TREE_TESS, VICTORY_ITER_TIER,
+        // VICTORY_WORLD_DIST_SCALE; each off without it).
         unsafe { victory_loader::detail::apply_asked(image.base(), size) };
     }
     // The title's pad effects on a DualSense or DualShock 4

@@ -1,6 +1,9 @@
-//! The title's level-of-detail and culling settings, overridden at load
-//! (`VICTORY_LOD_SCALE`, `VICTORY_SMALL_CULL`, `VICTORY_VEHICLE_LOD_BIAS`;
-//! each off without it): fewer and cheaper draws for the submitting thread.
+//! The title's level-of-detail, culling and RAGE 9 quality settings,
+//! overridden at load (`VICTORY_LOD_SCALE`, `VICTORY_SMALL_CULL`,
+//! `VICTORY_VEHICLE_LOD_BIAS`, `VICTORY_LOW_SHADOWS`, `VICTORY_SHADOW_CASCADES`,
+//! `VICTORY_SHADOW_DIST`, `VICTORY_LOW_VOLUMETRIC`, `VICTORY_TREE_TESS`,
+//! `VICTORY_ITER_TIER`, `VICTORY_WORLD_DIST_SCALE`; each off without it):
+//! fewer and cheaper draws for the submitting thread.
 //!
 //! The title reads them from its own settings (`settings.xml` in its storage,
 //! `advancedGraphics`: `lodScale`, `smallCullThreshold`, `vehicleLodBias`),
@@ -24,6 +27,27 @@
 //! come nearer. `smallCullThreshold` (1.0 as the title ships) culls small
 //! objects sooner the higher it is. `vehicleLodBias` (0.0) picks lower
 //! vehicle models the higher it is.
+//!
+//! The RAGE 9 switches (`VICTORY_LOW_SHADOWS` on) are a port of
+//! lobomfz/VIctory-xmem PR #211, `crates/victory-loader/src/detail.rs`
+//! (GPL-3.0; head 95966c70, with that PR's `VICTORY_WORLD_DIST_SCALE` upper
+//! bound fixed as in their 62bb91e). The switches our `VICTORY_TITLE_QUALITY`
+//! editor (the title's own quality enums) already reaches are left to it. The
+//! patch sites there are credited to ToLIManl/VIctory-Hydra (`engine.rs`,
+//! "Stage 14") and HSgod/ps5-fpsunlocker-gta6, verified against
+//! game_scarlett_master.exe 1.0.2.1.
+//!
+//! What they ask for, each off without it: `VICTORY_LOW_SHADOWS` pins the
+//! sun's shadow map to one resolution (the title picks 1536, 1280, 2048 or
+//! 4096 from `directionalShadowQuality`); `VICTORY_SHADOW_CASCADES` caps the
+//! cascades it draws (the title's 4); `VICTORY_SHADOW_DIST=low` puts both
+//! shadow distances at 0; `VICTORY_LOW_VOLUMETRIC=1` pins the
+//! volumetric/reflection map to 128 px and 7 mips; `VICTORY_TREE_TESS=0`
+//! turns tree tessellation off; `VICTORY_ITER_TIER=0` puts the subsystem
+//! iteration-count tier at its lowest; `VICTORY_WORLD_DIST_SCALE` scales the
+//! squared world LOD0/LOD1/LOD2 distances, so lower models and their pop come
+//! nearer. For `VICTORY_TREE_TESS` and `VICTORY_ITER_TIER` the 0 *is* the
+//! switch (xmem's spelling), not "off".
 
 use crate::frame_rate::Patched;
 use crate::resolution::Site;
@@ -75,6 +99,118 @@ pub(crate) const VEHICLE_LOD_BIAS: Site = Site {
     ],
 };
 
+/// +0x1ce8bb0: `GetShadowMapResolution`: `mov esi, 400h` (1024, what the
+/// title hands on when the quality is not one its table has), then
+/// `cmp edx, 3 ; ja` past `lea r10, [table] ; mov esi, [r10 + rax*4]` (the
+/// table is `directionalShadowQuality` 0..3 = 1536, 1280, 2048, 4096 a
+/// cascade).
+pub(crate) const SHADOW_RES: Site = Site {
+    at: 0x1ce8bb0,
+    what: "shadow map resolution",
+    bytes: &[
+        0x56, 0x57, 0x53, 0x48, 0x83, 0xec, 0x20, // push rsi ; push rdi ; push rbx ; sub rsp, 20h
+        0xbe, 0x00, 0x04, 0x00, 0x00, // mov esi, 400h
+        0x83, 0xfa, 0x03, // cmp edx, 3
+        0x77, 0x0d, // ja +0x0d
+        0x89, 0xd0, // mov eax, edx
+        0x4c, 0x8d, 0x15, 0x2e, 0x64, 0x6f, 0x04, // lea r10, [rip+0x46f642e]
+        0x41, 0x8b, 0x34, 0x82, // mov esi, [r10+rax*4]
+        0x48, 0x8b, 0x7c, 0x24, 0x60, // mov rdi, [rsp+60h]
+    ],
+};
+
+/// +0x5705b63: `mov dword [rip+0x2dd72cb], 4` (the shadow cascades the sun
+/// draws).
+pub(crate) const SHADOW_CASCADE_COUNT: Site = Site {
+    at: 0x5705b63,
+    what: "shadow cascade count",
+    bytes: &[0xc7, 0x05, 0xcb, 0x72, 0xdd, 0x02, 0x04, 0x00, 0x00, 0x00],
+};
+
+/// +0x5ad09fd: `vmovss xmm0, [rsi+0x1c4]` (the extended shadow distance).
+pub(crate) const SHADOW_DIST_EXT: Site = Site {
+    at: 0x5ad09fd,
+    what: "extended shadow distance",
+    bytes: &[0xc5, 0xfa, 0x10, 0x86, 0xc4, 0x01, 0x00, 0x00],
+};
+
+/// +0x5ad0a66: `vmovss xmm0, [rsi+0xbc]` (the 4-cascade shadow distance).
+pub(crate) const SHADOW_DIST_CASCADES: Site = Site {
+    at: 0x5ad0a66,
+    what: "4-cascade shadow distance",
+    bytes: &[0xc5, 0xfa, 0x10, 0x86, 0xbc, 0x00, 0x00, 0x00],
+};
+
+/// +0x1c9bea0: the volumetric/reflection map resolution setter: `xor eax,
+/// eax ; test ecx, ecx ; mov ecx, 80h`, the quality flag `setg al`, `shlx
+/// ecx, ecx, eax` (128 px, doubled when the quality is above 0), then the
+/// stores and `add eax, 7` (7 or 8 mips).
+pub(crate) const VOLUMETRIC_RES: Site = Site {
+    at: 0x1c9bea0,
+    what: "volumetric/reflection map resolution",
+    bytes: &[
+        0x31, 0xc0, 0x85, 0xc9, 0xb9, 0x80, 0x00, 0x00, 0x00, // xor eax, eax ; test ecx, ecx ; mov ecx, 80h
+        0xc6, 0x05, 0xc4, 0x8b, 0x8b, 0x06, 0x01, // mov byte [rip+0x68b8bc4], 1
+        0x0f, 0x9f, 0xc0, // setg al
+        0xc4, 0xe2, 0x79, 0xf7, 0xc9, // shlx ecx, ecx, eax
+        0x89, 0x05, 0x82, 0x57, 0x8b, 0x06, // mov [rip+0x68b5782], eax
+        0x83, 0xc0, 0x07, // add eax, 7
+        0x89, 0x0d, 0x61, 0x57, 0x8b, 0x06, // mov [rip+0x68b5761], ecx
+        0x89, 0x05, 0x5f, 0x57, 0x8b, 0x06, // mov [rip+0x68b575f], eax
+        0xc3, // ret
+    ],
+};
+
+/// +0x22436e9: `mov cl, [rsi+0x17c]` (`treeTessellationEnabled`) ; `call`.
+pub(crate) const TREE_TESS_CALL: Site = Site {
+    at: 0x22436e9,
+    what: "tree tessellation",
+    bytes: &[
+        0x8a, 0x8e, 0x7c, 0x01, 0x00, 0x00, // mov cl, [rsi+17ch]
+        0xe8, 0x8c, 0x82, 0xc7, 0x03, // call +0x3c7828c
+    ],
+};
+
+/// +0x2243767: `mov ecx, [rsi+0x60] ; mov edx, [rsi+0xd0] ; call` (the
+/// subsystem iteration-count tier).
+pub(crate) const SUBSYSTEM_ITER_TIER: Site = Site {
+    at: 0x2243767,
+    what: "subsystem iteration-count tier",
+    bytes: &[
+        0x8b, 0x4e, 0x60, // mov ecx, [rsi+60h]
+        0x8b, 0x96, 0xd0, 0x00, 0x00, 0x00, // mov edx, [rsi+0d0h]
+        0xe8, 0x4b, 0x58, 0x79, 0x03, // call +0x379584b
+    ],
+};
+
+/// The table the squared world LOD0/LOD1/LOD2 distances are read from (three
+/// f32 there; the replacement's 16-byte load reads the fourth along with
+/// them and never uses it).
+const WORLD_LOD_TABLE_RVA: usize = 0x7453e24;
+
+/// +0x4fd06cb: the three squared world LOD distances: each read from
+/// [`WORLD_LOD_TABLE_RVA`], squared, multiplied by the input in `xmm0` and
+/// stored to `[rax]`, `[rax+4]`, `[rax+8]`.
+pub(crate) const WORLD_LOD_DIST_SCALE: Site = Site {
+    at: 0x4fd06cb,
+    what: "world LOD distance scale",
+    bytes: &[
+        0xc5, 0xfa, 0x10, 0x0d, 0x51, 0x37, 0x48, 0x02, // vmovss xmm1, [rip+0x2483751]
+        0x48, 0x8b, 0x07, // mov rax, [rdi]
+        0xc5, 0xf2, 0x59, 0xc9, // vmulss xmm1, xmm1, xmm1
+        0xc5, 0xf2, 0x59, 0xc8, // vmulss xmm1, xmm1, xmm0
+        0xc5, 0xfa, 0x11, 0x08, // vmovss [rax], xmm1
+        0xc5, 0xfa, 0x10, 0x0d, 0x3e, 0x37, 0x48, 0x02, // vmovss xmm1, [rip+0x248373e]
+        0xc5, 0xf2, 0x59, 0xc9, // vmulss xmm1, xmm1, xmm1
+        0xc5, 0xf2, 0x59, 0xc8, // vmulss xmm1, xmm1, xmm0
+        0xc5, 0xfa, 0x11, 0x48, 0x04, // vmovss [rax+4], xmm1
+        0xc5, 0xfa, 0x10, 0x0d, 0x2d, 0x37, 0x48, 0x02, // vmovss xmm1, [rip+0x248372d]
+        0xc5, 0xf2, 0x59, 0xc9, // vmulss xmm1, xmm1, xmm1
+        0xc5, 0xf2, 0x59, 0xc0, // vmulss xmm1, xmm1, xmm0
+        0xc5, 0xfa, 0x11, 0x40, 0x08, // vmovss [rax+8], xmm1
+    ],
+};
+
 /// `rel32` from the end of an instruction at image offset `next` to `to`.
 fn rel(to: usize, next: usize) -> [u8; 4] {
     ((to as i64 - next as i64) as i32).to_le_bytes()
@@ -114,6 +250,103 @@ pub(crate) fn small_cull_code(threshold: f32) -> Vec<u8> {
 /// global its setter writes, the setter not called.
 pub(crate) fn vehicle_lod_bias_code(bias: f32) -> Vec<u8> {
     store_code(VEHICLE_LOD_BIAS.at, VEHICLE_LOD_BIAS_GLOBAL, bias, VEHICLE_LOD_BIAS.bytes.len())
+}
+
+/// What goes at [`SHADOW_RES`] (35 bytes) for `resolution` (512, 768, 1024,
+/// 1280, 1536 or 2048; `None` otherwise): 512 and 768 handed to the shadow
+/// map outright (the table lookup jumped over), 1024 the title's own default,
+/// 1280, 1536 and 2048 through its table.
+fn shadow_res_code(resolution: u32) -> Option<Vec<u8>> {
+    let mut code = SHADOW_RES.bytes.to_vec();
+    let table_index = match resolution {
+        512 | 768 => {
+            code[7] = 0xbe; // mov esi, resolution
+            code[8..12].copy_from_slice(&resolution.to_le_bytes());
+            None
+        }
+        // (1024 is the `mov esi, 400h` already in the bytes.)
+        1024 => None,
+        1280 => Some(1u32),
+        1536 => Some(0),
+        2048 => Some(2),
+        _ => return None,
+    };
+    match table_index {
+        // `mov edx, index ; mov eax, edx`, then the table lookup.
+        Some(index) => {
+            code[12] = 0xba;
+            code[13..17].copy_from_slice(&index.to_le_bytes());
+            code[17..19].copy_from_slice(&[0x89, 0xd0]);
+        }
+        // `mov edx, 1 ; jmp +0x0b`, past the table lookup.
+        None => code[12..19].copy_from_slice(&[0xba, 0x01, 0x00, 0x00, 0x00, 0xeb, 0x0b]),
+    }
+    Some(code)
+}
+
+/// What goes at [`SHADOW_CASCADE_COUNT`] (10 bytes) for `cascades`, 1 to 3
+/// (`None` otherwise): the store's immediate.
+fn shadow_cascade_code(cascades: u32) -> Option<Vec<u8>> {
+    if !(1..=3).contains(&cascades) {
+        return None;
+    }
+    let mut code = SHADOW_CASCADE_COUNT.bytes.to_vec();
+    code[6..10].copy_from_slice(&cascades.to_le_bytes());
+    Some(code)
+}
+
+/// What goes at [`SHADOW_DIST_EXT`] and [`SHADOW_DIST_CASCADES`] (8 bytes
+/// each): `vxorps xmm0, xmm0, xmm0` in place of the settings read, so both
+/// shadow distances come out 0.
+fn shadow_dist_min_code() -> Vec<u8> {
+    vec![0xc5, 0xf8, 0x57, 0xc0, 0x90, 0x90, 0x90, 0x90]
+}
+
+/// What goes at [`VOLUMETRIC_RES`] (46 bytes): `setg al` made nops, so the
+/// map stays the 128 px the code loads and the 7 mips it adds.
+fn low_volumetric_code() -> Vec<u8> {
+    let mut code = VOLUMETRIC_RES.bytes.to_vec();
+    code[16..19].copy_from_slice(&[0x90, 0x90, 0x90]);
+    code
+}
+
+/// What goes at [`TREE_TESS_CALL`] (11 bytes): `mov cl, 0` in place of the
+/// `treeTessellationEnabled` read, the call after it left.
+fn tree_tess_off_code() -> Vec<u8> {
+    let mut code = TREE_TESS_CALL.bytes.to_vec();
+    code[0..6].copy_from_slice(&[0xb1, 0x00, 0x90, 0x90, 0x90, 0x90]);
+    code
+}
+
+/// What goes at [`SUBSYSTEM_ITER_TIER`] (14 bytes): both tier reads
+/// (`ecx`, `edx`) zeroed, the call after them left.
+fn iter_tier_low_code() -> Vec<u8> {
+    let mut code = SUBSYSTEM_ITER_TIER.bytes.to_vec();
+    code[0..9].copy_from_slice(&[0x31, 0xc9, 0x31, 0xd2, 0x90, 0x90, 0x90, 0x90, 0x90]);
+    code
+}
+
+/// What goes at [`WORLD_LOD_DIST_SCALE`] (65 bytes) for `scale`: the three
+/// squared LOD distances read as one 16-byte load, squared, multiplied by
+/// `scale * scale` (broadcast) and by the input the title passes in `xmm0`,
+/// then stored to `[rax]`, `[rax+4]` and `[rax+8]`.
+fn world_dist_scale_code(scale: f32) -> Vec<u8> {
+    let table_disp = (WORLD_LOD_TABLE_RVA as i64 - (WORLD_LOD_DIST_SCALE.at + 26) as i64) as i32;
+    let mut code = Vec::with_capacity(WORLD_LOD_DIST_SCALE.bytes.len());
+    code.push(0xb8); // mov eax, scale * scale
+    code.extend_from_slice(&(scale * scale).to_bits().to_le_bytes());
+    code.extend_from_slice(&[0xc5, 0xf9, 0x6e, 0xc8]); // vmovd xmm1, eax
+    code.extend_from_slice(&[0xc5, 0xfa, 0x59, 0xc1]); // vmulss xmm0, xmm0, xmm1
+    code.extend_from_slice(&[0xc5, 0xf8, 0xc6, 0xc0, 0x00]); // vshufps xmm0, xmm0, xmm0, 0
+    code.extend_from_slice(&[0xc5, 0xf8, 0x10, 0x0d]); // vmovups xmm1, [rip+table]
+    code.extend_from_slice(&table_disp.to_le_bytes());
+    code.extend_from_slice(&[0xc5, 0xf0, 0x59, 0xc9]); // vmulps xmm1, xmm1, xmm1
+    code.extend_from_slice(&[0xc5, 0xf0, 0x59, 0xc8]); // vmulps xmm1, xmm1, xmm0
+    code.extend_from_slice(&[0x48, 0x8b, 0x07]); // mov rax, [rdi]
+    code.extend_from_slice(&[0xc5, 0xf8, 0x13, 0x08]); // vmovlps [rax], xmm1
+    code.extend_from_slice(&[0xc4, 0xe3, 0x79, 0x17, 0x48, 0x08, 0x02]); // vextractps [rax+8], xmm1, 2
+    code.resize(WORLD_LOD_DIST_SCALE.bytes.len(), 0x90);
+    code
 }
 
 /// A number in `range`; unset, empty, `0` or `off` is `None` (the title's
@@ -159,6 +392,81 @@ pub(crate) fn asked_small_cull() -> Option<f32> {
 /// `VICTORY_VEHICLE_LOD_BIAS=<b>`, -2 to 4 (the title's own 0.0; e.g. 0.5 or 1.5).
 pub(crate) fn asked_vehicle_lod_bias() -> Option<f32> {
     asked("VICTORY_VEHICLE_LOD_BIAS", -2.0..=4.0)
+}
+
+/// What a switch asks for, `var`'s value through `parse`: `None` if unset or
+/// one of the off spellings, or not one of the values `expected` names (said
+/// why).
+fn asked_switch<T>(var: &str, expected: &str, parse: impl Fn(&str) -> Option<T>) -> Option<T> {
+    let spec = std::env::var(var).ok()?;
+    let value = parse(&spec);
+    if value.is_none() && !is_off(&spec) {
+        eprintln!("VIctory: {var}={spec}: expected {expected}");
+    }
+    value
+}
+
+/// `VICTORY_LOW_SHADOWS=<n>`: 512, 768, 1024, 1280, 1536 or 2048, the
+/// resolution forced on the sun's shadow map.
+fn low_shadows(spec: &str) -> Option<(u32, Vec<u8>)> {
+    let resolution = spec.trim().parse::<u32>().ok()?;
+    Some((resolution, shadow_res_code(resolution)?))
+}
+
+/// `VICTORY_SHADOW_CASCADES=<n>`: 1 to 3, the cascades the sun's shadow is
+/// drawn in (the title's 4).
+fn shadow_cascades(spec: &str) -> Option<(u32, Vec<u8>)> {
+    let cascades = spec.trim().parse::<u32>().ok()?;
+    Some((cascades, shadow_cascade_code(cascades)?))
+}
+
+/// `VICTORY_SHADOW_DIST=low` (`min`, `1` or `on` as well): both shadow
+/// distances at 0, the minimum.
+fn shadow_dist(spec: &str) -> Option<Vec<u8>> {
+    matches!(spec.trim().to_ascii_lowercase().as_str(), "low" | "min" | "1" | "on")
+        .then(shadow_dist_min_code)
+}
+
+/// `VICTORY_LOW_VOLUMETRIC=1` (`on`, `low`, `128` or `true` as well): the
+/// volumetric/reflection map at 128 px and 7 mips whatever the quality is.
+fn low_volumetric(spec: &str) -> Option<Vec<u8>> {
+    matches!(
+        spec.trim().to_ascii_lowercase().as_str(),
+        "1" | "on" | "low" | "128" | "true"
+    )
+    .then(low_volumetric_code)
+}
+
+/// `VICTORY_TREE_TESS=0` (`off`, `false` or `no` as well): tree tessellation
+/// off.
+fn tree_tess_off(spec: &str) -> Option<Vec<u8>> {
+    matches!(
+        spec.trim().to_ascii_lowercase().as_str(),
+        "0" | "off" | "false" | "no"
+    )
+    .then(tree_tess_off_code)
+}
+
+/// `VICTORY_ITER_TIER=0` (`low` or `off` as well): the subsystem
+/// iteration-count tier at its lowest.
+fn iter_tier_low(spec: &str) -> Option<Vec<u8>> {
+    matches!(spec.trim().to_ascii_lowercase().as_str(), "0" | "low" | "off")
+        .then(iter_tier_low_code)
+}
+
+/// `VICTORY_WORLD_DIST_SCALE=<s>`, 0.05 to 1.0: the squared world LOD0/LOD1/
+/// LOD2 distances scale with `s * s` (1.0 is the title's own and is allowed
+/// as it is in xmem's docs).
+fn world_dist_scale(spec: &str) -> Option<(f32, Vec<u8>)> {
+    if is_off(spec) {
+        return None;
+    }
+    let scale = spec
+        .trim()
+        .parse::<f32>()
+        .ok()
+        .filter(|s| s.is_finite() && (0.05..=1.0).contains(s))?;
+    Some((scale, world_dist_scale_code(scale)))
 }
 
 /// Keeps `held` (globals by their offsets, and their values) at those values:
@@ -231,6 +539,36 @@ pub unsafe fn apply_asked(base: usize, size: usize) {
             format!("{b}"),
             vec![(VEHICLE_LOD_BIAS_GLOBAL, b)],
         ));
+    }
+    if let Some((resolution, code)) = asked_switch(
+        "VICTORY_LOW_SHADOWS",
+        "512, 768, 1024, 1280, 1536 or 2048",
+        low_shadows,
+    ) {
+        asked.push((&SHADOW_RES, code, format!("{resolution}px"), Vec::new()));
+    }
+    if let Some((cascades, code)) =
+        asked_switch("VICTORY_SHADOW_CASCADES", "1, 2 or 3", shadow_cascades)
+    {
+        asked.push((&SHADOW_CASCADE_COUNT, code, format!("{cascades}"), Vec::new()));
+    }
+    if let Some(code) = asked_switch("VICTORY_SHADOW_DIST", "low", shadow_dist) {
+        asked.push((&SHADOW_DIST_EXT, code.clone(), "min".into(), Vec::new()));
+        asked.push((&SHADOW_DIST_CASCADES, code, "min".into(), Vec::new()));
+    }
+    if let Some(code) = asked_switch("VICTORY_LOW_VOLUMETRIC", "1 or on", low_volumetric) {
+        asked.push((&VOLUMETRIC_RES, code, "128px/7mips".into(), Vec::new()));
+    }
+    if let Some(code) = asked_switch("VICTORY_TREE_TESS", "0 or off", tree_tess_off) {
+        asked.push((&TREE_TESS_CALL, code, "off".into(), Vec::new()));
+    }
+    if let Some(code) = asked_switch("VICTORY_ITER_TIER", "0 or low", iter_tier_low) {
+        asked.push((&SUBSYSTEM_ITER_TIER, code, "0".into(), Vec::new()));
+    }
+    if let Some((scale, code)) =
+        asked_switch("VICTORY_WORLD_DIST_SCALE", "0.05 to 1.0", world_dist_scale)
+    {
+        asked.push((&WORLD_LOD_DIST_SCALE, code, format!("{scale:.2}"), Vec::new()));
     }
     let mut held = Vec::new();
     for (site, code, value, globals) in asked {
@@ -320,5 +658,148 @@ mod tests {
         assert_eq!(parse("nan", 0.05..=1.0), None);
         assert_eq!(parse("-0.5", -2.0..=4.0), Some(-0.5));
         assert_eq!(parse("3.5", 0.25..=16.0), Some(3.5));
+    }
+
+    #[test]
+    fn rage9_switches_parse() {
+        // LOW_SHADOWS: the six resolutions, with the spaces around them.
+        for (spec, resolution) in [
+            ("512", 512),
+            ("768", 768),
+            ("1024", 1024),
+            ("1280", 1280),
+            (" 1536 ", 1536),
+            ("2048", 2048),
+        ] {
+            assert_eq!(low_shadows(spec).map(|(r, _)| r), Some(resolution), "{spec}");
+        }
+        for spec in ["0", "off", "256", "4096", "512.0", "high", ""] {
+            assert_eq!(low_shadows(spec), None, "{spec}");
+        }
+        // SHADOW_CASCADES: 1 to 3.
+        assert_eq!(
+            [1u32, 2, 3].map(|c| shadow_cascades(&c.to_string()).map(|(c, _)| c)),
+            [Some(1), Some(2), Some(3)]
+        );
+        for spec in ["0", "4", "off", "three", ""] {
+            assert_eq!(shadow_cascades(spec), None, "{spec}");
+        }
+        // SHADOW_DIST: low/min/1/on; 0 and off leave it.
+        for spec in ["low", "min", "1", "on", " LOW "] {
+            assert!(shadow_dist(spec).is_some(), "{spec}");
+        }
+        for spec in ["0", "off", "high", ""] {
+            assert_eq!(shadow_dist(spec), None, "{spec}");
+        }
+        // LOW_VOLUMETRIC: 1/on/low/128/true.
+        for spec in ["1", "on", "low", "128", "true", " ON "] {
+            assert!(low_volumetric(spec).is_some(), "{spec}");
+        }
+        for spec in ["0", "off", "2", ""] {
+            assert_eq!(low_volumetric(spec), None, "{spec}");
+        }
+        // TREE_TESS: 0/off/false/no are the switch, not "off".
+        for spec in ["0", "off", "false", "no", " FALSE "] {
+            assert!(tree_tess_off(spec).is_some(), "{spec}");
+        }
+        for spec in ["1", "on", "true", ""] {
+            assert_eq!(tree_tess_off(spec), None, "{spec}");
+        }
+        // ITER_TIER: 0/low/off.
+        for spec in ["0", "low", "off", " Low "] {
+            assert!(iter_tier_low(spec).is_some(), "{spec}");
+        }
+        for spec in ["1", "high", ""] {
+            assert_eq!(iter_tier_low(spec), None, "{spec}");
+        }
+        // WORLD_DIST_SCALE: 0.05 to 1.0, 1.0 allowed (xmem's docs), off for 0.
+        for (spec, scale) in [("0.05", 0.05), ("0.5", 0.5), (" 1 ", 1.0)] {
+            assert_eq!(world_dist_scale(spec).map(|(s, _)| s), Some(scale), "{spec}");
+        }
+        for spec in ["0", "off", "0.04", "1.5", "nan", "inf", ""] {
+            assert_eq!(world_dist_scale(spec), None, "{spec}");
+        }
+    }
+
+    #[test]
+    fn the_rage9_codes_store_or_skip_the_titles_values() {
+        // The shadow map: 1024 kept as the title's own, table lookup skipped.
+        let code = shadow_res_code(1024).unwrap();
+        assert_eq!(code.len(), SHADOW_RES.bytes.len());
+        assert_eq!(code[7..12], [0xbe, 0x00, 0x04, 0x00, 0x00]);
+        assert_eq!(code[12..19], [0xba, 0x01, 0x00, 0x00, 0x00, 0xeb, 0x0b]);
+        // 512 and 768 handed to the shadow map outright.
+        for (resolution, bytes) in [(512u32, [0xbe, 0x00, 0x02, 0x00, 0x00]), (768, [0xbe, 0x00, 0x03, 0x00, 0x00])] {
+            let code = shadow_res_code(resolution).unwrap();
+            assert_eq!(code.len(), SHADOW_RES.bytes.len());
+            assert_eq!(code[7..12], bytes);
+            assert_eq!(code[12..19], [0xba, 0x01, 0x00, 0x00, 0x00, 0xeb, 0x0b]);
+        }
+        // 1280, 1536 and 2048 through the table, by its index.
+        for (resolution, index) in [(1280u32, 1u32), (1536, 0), (2048, 2)] {
+            let code = shadow_res_code(resolution).unwrap();
+            assert_eq!(code.len(), SHADOW_RES.bytes.len());
+            assert_eq!(code[12], 0xba, "mov edx, index");
+            assert_eq!(code[13..17], index.to_le_bytes());
+            assert_eq!(code[17..19], [0x89, 0xd0], "mov eax, edx");
+        }
+        assert_eq!(shadow_res_code(4096), None);
+        // The cascades: the store's immediate.
+        for cascades in 1..=3u32 {
+            let code = shadow_cascade_code(cascades).unwrap();
+            assert_eq!(code.len(), SHADOW_CASCADE_COUNT.bytes.len());
+            assert_eq!(code[6..10], cascades.to_le_bytes());
+        }
+        // Both shadow distances zeroed.
+        let code = shadow_dist_min_code();
+        assert_eq!(code.len(), SHADOW_DIST_EXT.bytes.len());
+        assert_eq!(code.len(), SHADOW_DIST_CASCADES.bytes.len());
+        assert_eq!(code, [0xc5, 0xf8, 0x57, 0xc0, 0x90, 0x90, 0x90, 0x90]);
+        // The volumetric map: only `setg al` made nops.
+        let code = low_volumetric_code();
+        assert_eq!(code.len(), VOLUMETRIC_RES.bytes.len());
+        assert_eq!(code[16..19], [0x90, 0x90, 0x90]);
+        assert_eq!(code[..16], VOLUMETRIC_RES.bytes[..16]);
+        assert_eq!(code[19..], VOLUMETRIC_RES.bytes[19..]);
+        // Tree tessellation: `mov cl, 0`, the call after it left.
+        let code = tree_tess_off_code();
+        assert_eq!(code.len(), TREE_TESS_CALL.bytes.len());
+        assert_eq!(code[..6], [0xb1, 0x00, 0x90, 0x90, 0x90, 0x90]);
+        assert_eq!(code[6..], TREE_TESS_CALL.bytes[6..]);
+        // The iteration tier: both reads zeroed, the call after them left.
+        let code = iter_tier_low_code();
+        assert_eq!(code.len(), SUBSYSTEM_ITER_TIER.bytes.len());
+        assert_eq!(code[..9], [0x31, 0xc9, 0x31, 0xd2, 0x90, 0x90, 0x90, 0x90, 0x90]);
+        assert_eq!(code[9..], SUBSYSTEM_ITER_TIER.bytes[9..]);
+    }
+
+    #[test]
+    fn the_world_dist_scale_code_scales_the_tables_squares() {
+        let code = world_dist_scale_code(0.5);
+        assert_eq!(code.len(), WORLD_LOD_DIST_SCALE.bytes.len());
+        assert_eq!(code[0], 0xb8, "mov eax, scale * scale");
+        assert_eq!(f32::from_bits(u32::from_le_bytes(code[1..5].try_into().unwrap())), 0.25);
+        assert_eq!(code[5..9], [0xc5, 0xf9, 0x6e, 0xc8], "vmovd xmm1, eax");
+        assert_eq!(code[9..13], [0xc5, 0xfa, 0x59, 0xc1], "vmulss xmm0, xmm0, xmm1");
+        assert_eq!(code[13..18], [0xc5, 0xf8, 0xc6, 0xc0, 0x00], "vshufps xmm0, xmm0, xmm0, 0");
+        assert_eq!(code[18..22], [0xc5, 0xf8, 0x10, 0x0d], "vmovups xmm1, [rip+table]");
+        // The displacement counts from the end of the 8-byte load, 26 bytes
+        // into the replacement, to the table.
+        let disp = i32::from_le_bytes(code[22..26].try_into().unwrap());
+        assert_eq!(
+            (WORLD_LOD_DIST_SCALE.at as i64 + 26 + i64::from(disp)) as usize,
+            WORLD_LOD_TABLE_RVA
+        );
+        assert_eq!(
+            code[26..48],
+            [
+                0xc5, 0xf0, 0x59, 0xc9, // vmulps xmm1, xmm1, xmm1
+                0xc5, 0xf0, 0x59, 0xc8, // vmulps xmm1, xmm1, xmm0
+                0x48, 0x8b, 0x07, // mov rax, [rdi]
+                0xc5, 0xf8, 0x13, 0x08, // vmovlps [rax], xmm1
+                0xc4, 0xe3, 0x79, 0x17, 0x48, 0x08, 0x02, // vextractps [rax+8], xmm1, 2
+            ]
+        );
+        assert!(code[48..].iter().all(|&b| b == 0x90), "the rest nops");
     }
 }

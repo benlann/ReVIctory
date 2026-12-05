@@ -696,3 +696,58 @@ fn small_floats_widen_as_halves() {
     // A 16-bit float is a half already, sign included.
     assert_eq!(half(0xBC00 << half_shift(16)), -1.0);
 }
+
+#[test]
+fn lds_b128_coalesced_read_and_write_lower_and_validate() {
+    use super::super::validator::Validator;
+    // Compute shader: [numthreads(64, 1, 1)], 1024 bytes (256 dwords) or 512 bytes (128 dwords) LDS.
+    // v1 = tid.x * 16; ds_write_b128 v1, v[4:7]; s_barrier; ds_read_b128 v[4:7], v1; s_endpgm
+    // Ensures both provably in-bounds paths and unbounded fallback paths validate under DXIL.
+    let words = [
+        0x7E08_0281, // v_mov_b32 v4, 1
+        0x7E0A_0282, // v_mov_b32 v5, 2
+        0x7E0C_0283, // v_mov_b32 v6, 3
+        0x7E0E_0284, // v_mov_b32 v7, 4
+        0x3602_0004, // v_lshlrev_b32 v1, 4, v0
+        0xDB7C_0000,
+        0x0000_0401, // ds_write_b128 v1, v[4:7]
+        0xBF8A_0000, // s_barrier
+        0xDBFC_0000,
+        0x0400_0001, // ds_read_b128 v[4:7], v1
+        S_ENDPGM,
+    ];
+    let code: Vec<u8> = words.into_iter().flat_map(u32::to_le_bytes).collect();
+    for (wave64, lds_blocks) in [(false, 2u32), (true, 2), (false, 1)] {
+        let p = ir::build(&code, wave64, 16).unwrap();
+        let st = structure::structure(&p).unwrap();
+        let native = NativeProgram {
+            stage: HwStage::Cs,
+            wave64,
+            vgprs: 16,
+            layout: vec![],
+            used: vec![],
+            io: StageIo::Cs(ComputeIo {
+                threads: [64, 1, 1],
+                rsrc2: lds_blocks << 15,
+            }),
+            code: code.clone(),
+        };
+        let res = resource::track(&p, &native.layout, native.stage, Some(&st)).unwrap();
+        let io = io::raise(&p, &native).unwrap();
+        let mut s = lower(&Parts {
+            native: &native,
+            p: &p,
+            st: &st,
+            io: &io,
+            res: &res,
+            inputs: vec![],
+            outputs: vec![],
+            prims: vec![],
+            mesh_stride: 0,
+        })
+        .expect("ds_b128 compute shader lowers");
+        if let Some(mut v) = Validator::default_path().and_then(|p| Validator::load(Some(&p)).ok()) {
+            v.validate(&mut s.dxil).expect("ds_b128 DXIL validates");
+        }
+    }
+}

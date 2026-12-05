@@ -741,6 +741,8 @@ impl Shader {
         let passes = super::shader_opt() & super::bitcode::opt::MODULE;
         if passes != 0 {
             self.m.fast_math = super::fast_math();
+            self.m.threads = self.threads;
+            self.m.wave_size = self.wave_size;
             self.m.optimise(passes);
             let used = self.m.usage();
             for (flag, used) in [

@@ -6895,7 +6895,15 @@ fn radio_tab(ui: &mut egui::Ui, _state: &mut MenuState, _inspector: &mut Inspect
     use super::feed::{RadioCommand, RadioMode};
     let snap = super::feed::radio_snapshot();
 
-    ui.label(egui::RichText::new("LOCAL CAR RADIO").size(13.0).strong().color(TEXT));
+    ui.horizontal(|ui| {
+        ui.label(egui::RichText::new("LOCAL CAR RADIO").size(13.0).strong().color(TEXT));
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            let toggle_text = if snap.enabled { "Mod: ENABLED" } else { "Mod: DISABLED" };
+            if ui.selectable_label(snap.enabled, toggle_text).clicked() {
+                super::feed::request_radio(RadioCommand::SetEnabled(!snap.enabled));
+            }
+        });
+    });
     ui.label(
         egui::RichText::new("Auto-plays your music folder in vehicles when the radio wheel is OFF (F10 Play/Pause, F12 Next, Shift+F12 Prev, Ctrl+Up/Down Vol).")
             .size(11.0)
@@ -6903,10 +6911,14 @@ fn radio_tab(ui: &mut egui::Ui, _state: &mut MenuState, _inspector: &mut Inspect
     );
     ui.add_space(6.0);
 
-    let (status_label, status_col) = if snap.playing {
+    let (status_label, status_col) = if !snap.enabled {
+        ("MOD DISABLED", DIM)
+    } else if snap.playing && snap.ducked {
+        ("PLAYING (DUCKED FOR DIALOGUE)", TEAL)
+    } else if snap.playing {
         ("PLAYING", TEAL)
     } else if snap.game_radio_active {
-        ("PAUSED (GTA STATION ACTIVE)", AMBER)
+        ("PAUSED (GTA RADIO / CUTSCENE ACTIVE)", AMBER)
     } else if !snap.in_vehicle && snap.mode != RadioMode::AlwaysOn && snap.mode != RadioMode::Manual {
         ("PAUSED (ON FOOT)", DIM)
     } else {

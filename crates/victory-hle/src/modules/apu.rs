@@ -80,13 +80,26 @@ const MAX_FRAMES: usize = 5760;
 
 static ACTIVE_OPUS_STREAMS: AtomicU32 = AtomicU32::new(0);
 static ACTIVE_CONVERT_OPUS_STREAMS: AtomicU32 = AtomicU32::new(0);
+static LAST_OPUS_PROCESS_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static LAST_CONVERT_OPUS_PROCESS_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+fn apu_now_ms() -> u64 {
+    static START: OnceLock<std::time::Instant> = OnceLock::new();
+    START.get_or_init(std::time::Instant::now).elapsed().as_millis() as u64
+}
 
 /// Returns `(active_decode_opus, active_decode_convert_opus)` stream counts.
 /// GTA V uses `DECODE_OPUS` for radio/music streams and `DECODE_CONVERT_OPUS` for voice/phone/cutscene dialogue.
-pub(crate) fn active_opus_counts() -> (u32, u32) {
+/// Returns `(active_decode_opus, active_decode_convert_opus, ms_since_music_packet, ms_since_voice_packet)`.
+pub(crate) fn opus_activity() -> (u32, u32, u64, u64) {
+    let now = apu_now_ms();
+    let last_m = LAST_OPUS_PROCESS_MS.load(Ordering::Relaxed);
+    let last_v = LAST_CONVERT_OPUS_PROCESS_MS.load(Ordering::Relaxed);
     (
         ACTIVE_OPUS_STREAMS.load(Ordering::Relaxed),
         ACTIVE_CONVERT_OPUS_STREAMS.load(Ordering::Relaxed),
+        if last_m == 0 { u64::MAX } else { now.saturating_sub(last_m) },
+        if last_v == 0 { u64::MAX } else { now.saturating_sub(last_v) },
     )
 }
 
@@ -347,14 +360,21 @@ fn run(job: Job) {
                 }
             }
             Command::Notify => {}
-            Command::Process(command) => match state.as_mut() {
+            Command::Process(command) => {
+                if kind == DECODE_OPUS {
+                    LAST_OPUS_PROCESS_MS.store(apu_now_ms(), Ordering::Relaxed);
+                } else if kind == DECODE_CONVERT_OPUS {
+                    LAST_CONVERT_OPUS_PROCESS_MS.store(apu_now_ms(), Ordering::Relaxed);
+                }
+                match state.as_mut() {
                 Some(s) if kind == DECODE_OPUS => match s.decoder.as_mut() {
                     Some(d) => process(d, options, &command, &mut result),
                     None => result.error = INVALID_STREAM,
                 },
                 Some(s) => s.convert(options, chunk, &command, &mut result),
                 None => result.error = INVALID_STREAM,
-            },
+            }
+            }
         }
     }
     *slot.result.lock().unwrap_or_else(|e| e.into_inner()) = result;

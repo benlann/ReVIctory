@@ -1529,6 +1529,8 @@ impl RadioMode {
 
 #[derive(Clone, Debug)]
 pub struct RadioSnapshot {
+    pub enabled: bool,
+    pub ducked: bool,
     pub playing: bool,
     pub user_paused: bool,
     pub in_vehicle: bool,
@@ -1550,6 +1552,8 @@ pub struct RadioSnapshot {
 impl Default for RadioSnapshot {
     fn default() -> Self {
         Self {
+            enabled: true,
+            ducked: false,
             playing: false,
             user_paused: false,
             in_vehicle: false,
@@ -1572,6 +1576,7 @@ impl Default for RadioSnapshot {
 
 #[derive(Clone, Debug)]
 pub enum RadioCommand {
+    SetEnabled(bool),
     TogglePlayPause,
     Next,
     Prev,

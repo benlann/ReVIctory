@@ -48,6 +48,8 @@ const PLAYER_VEHICLE: usize = 0xab7_60c8;
 
 static BASE: AtomicUsize = AtomicUsize::new(0);
 static STARTED: AtomicBool = AtomicBool::new(false);
+static ENABLED: AtomicBool = AtomicBool::new(true);
+static DUCKED: AtomicBool = AtomicBool::new(false);
 static VOLUME_PCT: AtomicU8 = AtomicU8::new(75);
 static USER_PAUSED: AtomicBool = AtomicBool::new(false);
 static SHUFFLE: AtomicBool = AtomicBool::new(true);
@@ -79,7 +81,8 @@ struct RadioState {
 impl RadioState {
     fn new() -> Self {
         let folder = resolve_music_dir();
-        let (mode, volume, shuffle) = load_config();
+        let (enabled, mode, volume, shuffle) = load_config();
+        ENABLED.store(enabled, Relaxed);
         VOLUME_PCT.store(volume, Relaxed);
         SHUFFLE.store(shuffle, Relaxed);
         let seed = std::time::SystemTime::now()
@@ -200,6 +203,8 @@ impl RadioState {
                 }
             });
         RadioSnapshot {
+            enabled: ENABLED.load(Relaxed),
+            ducked: DUCKED.load(Relaxed),
             playing: self.playing,
             user_paused: USER_PAUSED.load(Relaxed),
             in_vehicle: self.in_vehicle,
@@ -275,7 +280,8 @@ fn read_config_dir() -> Option<PathBuf> {
     None
 }
 
-fn load_config() -> (RadioMode, u8, bool) {
+fn load_config() -> (bool, RadioMode, u8, bool) {
+    let mut enabled = true;
     let mut mode = RadioMode::RadioOff;
     let mut vol = 75u8;
     let mut shuffle = true;
@@ -283,6 +289,7 @@ fn load_config() -> (RadioMode, u8, bool) {
         for line in raw.lines() {
             let Some((k, v)) = line.split_once('=') else { continue };
             match k.trim() {
+                "enabled" => enabled = v.trim() != "0",
                 "mode" => mode = RadioMode::from_str_key(v.trim()),
                 "volume" => vol = v.trim().parse::<u8>().unwrap_or(75).min(100),
                 "shuffle" => shuffle = v.trim() != "0",
@@ -290,13 +297,14 @@ fn load_config() -> (RadioMode, u8, bool) {
             }
         }
     }
-    (mode, vol, shuffle)
+    (enabled, mode, vol, shuffle)
 }
 
 fn save_config(st: &RadioState) {
     let dir_str = st.folder.as_ref().map(|p| p.display().to_string()).unwrap_or_default();
     let body = format!(
-        "dir={}\nmode={}\nvolume={}\nshuffle={}\n",
+        "enabled={}\ndir={}\nmode={}\nvolume={}\nshuffle={}\n",
+        u8::from(ENABLED.load(Relaxed)),
         dir_str,
         st.mode.as_str_key(),
         VOLUME_PCT.load(Relaxed),
@@ -418,7 +426,11 @@ fn tick_controller(keys: &mut KeyEdges) {
     } else {
         false
     };
-    let game_radio_active = audio::radio_stream_active();
+    let (opus_music, opus_voice, ms_since_music, ms_since_voice) = apu::opus_activity();
+    // GTA radio stations and cutscene music tracks stream through `DECODE_OPUS`.
+    let game_radio_active = (opus_music > 0 && ms_since_music < 450) || audio::radio_stream_active();
+    // In-car character dialogue (e.g. Jason & Lucia conversations) and phone calls stream through `DECODE_CONVERT_OPUS`.
+    let dialogue_active = opus_voice > 0 && ms_since_voice < 650;
 
     let mut st = state().lock().unwrap_or_else(|e| e.into_inner());
     st.in_vehicle = in_vehicle;
@@ -426,6 +438,24 @@ fn tick_controller(keys: &mut KeyEdges) {
 
     for cmd in feed::take_radio_commands() {
         apply_command(&mut st, cmd);
+    }
+
+    if !ENABLED.load(Relaxed) {
+        if st.playing {
+            st.playing = false;
+            send_player(PlayerMsg::StopAndClear);
+        }
+        st.engaged = false;
+        DUCKED.store(false, Relaxed);
+        feed::publish_radio(st.snapshot());
+        return;
+    }
+
+    let was_ducked = DUCKED.swap(dialogue_active, Relaxed);
+    if dialogue_active != was_ducked {
+        let base_vol = VOLUME_PCT.load(Relaxed);
+        let eff_vol = if dialogue_active { (base_vol / 5).max(3) } else { base_vol };
+        send_player(PlayerMsg::SetVolume(eff_vol));
     }
 
     if f10_edge {
@@ -506,6 +536,20 @@ fn apply_folder_change(st: &mut RadioState, new_dir: PathBuf) {
 
 fn apply_command(st: &mut RadioState, cmd: RadioCommand) {
     match cmd {
+        RadioCommand::SetEnabled(on) => {
+            ENABLED.store(on, Relaxed);
+            save_config(st);
+            if !on {
+                st.playing = false;
+                st.engaged = false;
+                send_player(PlayerMsg::StopAndClear);
+                st.show_toast("Local Radio: Disabled");
+            } else {
+                USER_PAUSED.store(false, Relaxed);
+                st.last_announced_idx = None;
+                st.show_toast("Local Radio: Enabled");
+            }
+        }
         RadioCommand::TogglePlayPause => {
             let new_paused = !USER_PAUSED.load(Relaxed);
             USER_PAUSED.store(new_paused, Relaxed);
@@ -564,7 +608,8 @@ fn apply_command(st: &mut RadioState, cmd: RadioCommand) {
         RadioCommand::SetVolume(vol) => {
             let clamped = vol.min(100);
             VOLUME_PCT.store(clamped, Relaxed);
-            send_player(PlayerMsg::SetVolume(clamped));
+            let eff = if DUCKED.load(Relaxed) { (clamped / 5).max(3) } else { clamped };
+            send_player(PlayerMsg::SetVolume(eff));
             save_config(st);
             st.show_toast(format!("Local Radio Volume: {clamped}%"));
         }
@@ -629,7 +674,7 @@ fn on_track_finished() {
 }
 
 fn perceptual_wave_volume(pct: u8) -> u32 {
-    let norm = (f32::from(pct.min(100)) / 100.0).powi(2);
+    let norm = (f32::from(pct.min(100)) / 100.0).powi(3) * 0.45;
     let ch = (norm * 65535.0).round() as u32;
     (ch << 16) | ch
 }

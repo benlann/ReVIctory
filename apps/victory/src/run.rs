@@ -421,6 +421,19 @@ pub fn run(
             victory_loader::range_allocator::apply_asked(image.base(), size, &hash);
         }
     }
+    // The retail build's per-object tint lookup never stops at an empty hash
+    // group slot, so an object left in a view's draw list after its table
+    // entry was removed spins a render worker forever: the freeze when the
+    // house repairs task completes. Its step to the next group goes through
+    // int3 padding that returns when the group has an empty slot (ported from
+    // gamingwithhomie/larp #553, GPL-3.0-or-later); the retail build only,
+    // and `VICTORY_TINT_LOOP_FIX=0` leaves the title alone.
+    #[cfg(windows)]
+    if execute {
+        let size = image.info().size_of_image as usize;
+        // SAFETY: the image stays mapped and nothing of it has run yet.
+        unsafe { victory_loader::tint_lookup::apply_asked(image.base(), size, hash.as_str()) };
+    }
     // Surgical recompilation (VICTORY_RECOMP=1, or VICTORY_RECOMP_TABLES /
     // VICTORY_RECOMP_RING / VICTORY_RECOMP_READBACK): replaces hot
     // descriptor-table fillers, constant-ring allocators, and Heap 0/2

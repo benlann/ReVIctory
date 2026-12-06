@@ -55,6 +55,8 @@ pub mod settings_hook;
 pub mod stream_pump;
 pub mod submit_merge;
 pub mod telemetry;
+#[cfg(windows)]
+pub mod tint_lookup;
 pub mod title_quality;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod profile;

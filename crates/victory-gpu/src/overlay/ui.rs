@@ -6932,7 +6932,17 @@ fn radio_tab(ui: &mut egui::Ui, _state: &mut MenuState, _inspector: &mut Inspect
         .inner_margin(egui::Margin::same(10))
         .show(ui, |ui| {
             ui.horizontal(|ui| {
-                ui.label(egui::RichText::new(status_label).size(11.0).strong().color(status_col));
+                ui.horizontal(|ui| {
+        ui.label(egui::RichText::new(status_label).size(11.0).strong().color(status_col));
+        ui.label(
+            egui::RichText::new(format!(
+                "  |  APU: Stereo={}  Mono={}  Voice={}",
+                snap.opus_stereo, snap.opus_mono, snap.opus_voice
+            ))
+            .size(10.5)
+            .color(DIM),
+        );
+    });
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     ui.label(
                         egui::RichText::new(format!(

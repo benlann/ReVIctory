@@ -70,6 +70,9 @@ struct RadioState {
     mode: RadioMode,
     in_vehicle: bool,
     game_radio_active: bool,
+    opus_stereo: u32,
+    opus_mono: u32,
+    opus_voice: u32,
     engaged: bool,
     playing: bool,
     rng_state: u64,
@@ -96,6 +99,9 @@ impl RadioState {
             mode,
             in_vehicle: false,
             game_radio_active: false,
+            opus_stereo: 0,
+            opus_mono: 0,
+            opus_voice: 0,
             engaged: false,
             playing: false,
             rng_state: seed,
@@ -209,6 +215,9 @@ impl RadioState {
             user_paused: USER_PAUSED.load(Relaxed),
             in_vehicle: self.in_vehicle,
             game_radio_active: self.game_radio_active,
+            opus_stereo: self.opus_stereo,
+            opus_mono: self.opus_mono,
+            opus_voice: self.opus_voice,
             engaged: self.engaged,
             mode: self.mode,
             shuffle: SHUFFLE.load(Relaxed),
@@ -426,15 +435,19 @@ fn tick_controller(keys: &mut KeyEdges) {
     } else {
         false
     };
-    let (opus_music, opus_voice, ms_since_music, ms_since_voice) = apu::opus_activity();
-    // GTA radio stations and cutscene music tracks stream through `DECODE_OPUS`.
-    let game_radio_active = (opus_music > 0 && ms_since_music < 450) || audio::radio_stream_active();
-    // In-car character dialogue (e.g. Jason & Lucia conversations) and phone calls stream through `DECODE_CONVERT_OPUS`.
+    let (opus_stereo, opus_mono, opus_voice, ms_since_stereo, _ms_since_mono, ms_since_voice) = apu::opus_telemetry();
+    // Stereo Opus streams (`channels == 2`) carry GTA radio stations and stereo cutscene music.
+    // Mono `DECODE_OPUS` streams carry world/engine/ambient beds and are ignored so Radio OFF plays normally.
+    let game_radio_active = (opus_stereo > 0 && ms_since_stereo < 450) || audio::radio_stream_active();
+    // Mono `DECODE_CONVERT_OPUS` carries in-car character dialogue (e.g. Jason & Lucia) and phone calls.
     let dialogue_active = opus_voice > 0 && ms_since_voice < 650;
 
     let mut st = state().lock().unwrap_or_else(|e| e.into_inner());
     st.in_vehicle = in_vehicle;
     st.game_radio_active = game_radio_active;
+    st.opus_stereo = opus_stereo;
+    st.opus_mono = opus_mono;
+    st.opus_voice = opus_voice;
 
     for cmd in feed::take_radio_commands() {
         apply_command(&mut st, cmd);

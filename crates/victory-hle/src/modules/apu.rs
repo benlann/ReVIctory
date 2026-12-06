@@ -78,28 +78,66 @@ const MORE_OUTPUT_AVAILABLE: u32 = 4;
 /// The longest Opus packet duration at 48 kHz (120 ms).
 const MAX_FRAMES: usize = 5760;
 
-static ACTIVE_OPUS_STREAMS: AtomicU32 = AtomicU32::new(0);
-static ACTIVE_CONVERT_OPUS_STREAMS: AtomicU32 = AtomicU32::new(0);
-static LAST_OPUS_PROCESS_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-static LAST_CONVERT_OPUS_PROCESS_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static ACTIVE_STEREO_OPUS: AtomicU32 = AtomicU32::new(0);
+static ACTIVE_MONO_OPUS: AtomicU32 = AtomicU32::new(0);
+static ACTIVE_VOICE_OPUS: AtomicU32 = AtomicU32::new(0);
+static LAST_STEREO_OPUS_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static LAST_MONO_OPUS_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static LAST_VOICE_OPUS_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 fn apu_now_ms() -> u64 {
     static START: OnceLock<std::time::Instant> = OnceLock::new();
     START.get_or_init(std::time::Instant::now).elapsed().as_millis() as u64
 }
 
-/// Returns `(active_decode_opus, active_decode_convert_opus)` stream counts.
-/// GTA V uses `DECODE_OPUS` for radio/music streams and `DECODE_CONVERT_OPUS` for voice/phone/cutscene dialogue.
-/// Returns `(active_decode_opus, active_decode_convert_opus, ms_since_music_packet, ms_since_voice_packet)`.
-pub(crate) fn opus_activity() -> (u32, u32, u64, u64) {
+fn record_stream_delta(kind: u32, channels: u32, delta: i32) {
+    let target = if kind == DECODE_OPUS || kind == DECODE_CONVERT_OPUS {
+        if channels == 2 {
+            Some(&ACTIVE_STEREO_OPUS)
+        } else if kind == DECODE_CONVERT_OPUS {
+            Some(&ACTIVE_VOICE_OPUS)
+        } else {
+            Some(&ACTIVE_MONO_OPUS)
+        }
+    } else {
+        None
+    };
+    if let Some(counter) = target {
+        if delta > 0 {
+            counter.fetch_add(delta as u32, Ordering::Relaxed);
+        } else if delta < 0 {
+            let sub = (-delta) as u32;
+            let _ = counter.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| Some(n.saturating_sub(sub)));
+        }
+    }
+}
+
+fn record_stream_packet(kind: u32, channels: u32) {
     let now = apu_now_ms();
-    let last_m = LAST_OPUS_PROCESS_MS.load(Ordering::Relaxed);
-    let last_v = LAST_CONVERT_OPUS_PROCESS_MS.load(Ordering::Relaxed);
+    if kind == DECODE_OPUS || kind == DECODE_CONVERT_OPUS {
+        if channels == 2 {
+            LAST_STEREO_OPUS_MS.store(now, Ordering::Relaxed);
+        } else if kind == DECODE_CONVERT_OPUS {
+            LAST_VOICE_OPUS_MS.store(now, Ordering::Relaxed);
+        } else {
+            LAST_MONO_OPUS_MS.store(now, Ordering::Relaxed);
+        }
+    }
+}
+
+/// Returns `(stereo_active, mono_active, voice_active, ms_since_stereo, ms_since_mono, ms_since_voice)`.
+pub(crate) fn opus_telemetry() -> (u32, u32, u32, u64, u64, u64) {
+    let now = apu_now_ms();
+    let ls = LAST_STEREO_OPUS_MS.load(Ordering::Relaxed);
+    let lm = LAST_MONO_OPUS_MS.load(Ordering::Relaxed);
+    let lv = LAST_VOICE_OPUS_MS.load(Ordering::Relaxed);
     (
-        ACTIVE_OPUS_STREAMS.load(Ordering::Relaxed),
-        ACTIVE_CONVERT_OPUS_STREAMS.load(Ordering::Relaxed),
-        if last_m == 0 { u64::MAX } else { now.saturating_sub(last_m) },
-        if last_v == 0 { u64::MAX } else { now.saturating_sub(last_v) },
+        ACTIVE_STEREO_OPUS.load(Ordering::Relaxed),
+        ACTIVE_MONO_OPUS.load(Ordering::Relaxed),
+        ACTIVE_VOICE_OPUS.load(Ordering::Relaxed),
+        if ls == 0 { u64::MAX } else { now.saturating_sub(ls) },
+        if lm == 0 { u64::MAX } else { now.saturating_sub(lm) },
+        if lv == 0 { u64::MAX } else { now.saturating_sub(lv) },
     )
 }
 
@@ -333,11 +371,7 @@ fn run(job: Job) {
                     match Stream::new(kind, channels, start_pitch) {
                         Some(s) => {
                             tracing::debug!(stream, channels, kind, "audio stream activated");
-                            if kind == DECODE_OPUS {
-                                ACTIVE_OPUS_STREAMS.fetch_add(1, Ordering::Relaxed);
-                            } else if kind == DECODE_CONVERT_OPUS {
-                                ACTIVE_CONVERT_OPUS_STREAMS.fetch_add(1, Ordering::Relaxed);
-                            }
+                            record_stream_delta(kind, channels, 1);
                             *state = Some(s);
                             S_OK
                         }
@@ -346,12 +380,8 @@ fn run(job: Job) {
                 };
             }
             Command::Deactivate => {
-                if state.take().is_some() {
-                    if kind == DECODE_OPUS {
-                        let _ = ACTIVE_OPUS_STREAMS.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_sub(1));
-                    } else if kind == DECODE_CONVERT_OPUS {
-                        let _ = ACTIVE_CONVERT_OPUS_STREAMS.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_sub(1));
-                    }
+                if let Some(s) = state.take() {
+                    record_stream_delta(kind, s.channels(), -1);
                 }
             }
             Command::Reset { decoder_only } => {
@@ -361,10 +391,8 @@ fn run(job: Job) {
             }
             Command::Notify => {}
             Command::Process(command) => {
-                if kind == DECODE_OPUS {
-                    LAST_OPUS_PROCESS_MS.store(apu_now_ms(), Ordering::Relaxed);
-                } else if kind == DECODE_CONVERT_OPUS {
-                    LAST_CONVERT_OPUS_PROCESS_MS.store(apu_now_ms(), Ordering::Relaxed);
+                if let Some(s) = state.as_ref() {
+                    record_stream_packet(kind, s.channels());
                 }
                 match state.as_mut() {
                 Some(s) if kind == DECODE_OPUS => match s.decoder.as_mut() {
@@ -492,12 +520,11 @@ pub extern "system" fn XApuDisconnect(handle: *mut Connection) -> HRESULT {
         }
         std::thread::yield_now();
     }
-    let leftover = connection.shared.streams.iter().filter(|s| s.lock().map(|g| g.is_some()).unwrap_or(false)).count() as u32;
-    if leftover > 0 {
-        if connection.process == DECODE_OPUS {
-            let _ = ACTIVE_OPUS_STREAMS.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| Some(n.saturating_sub(leftover)));
-        } else if connection.process == DECODE_CONVERT_OPUS {
-            let _ = ACTIVE_CONVERT_OPUS_STREAMS.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| Some(n.saturating_sub(leftover)));
+    for slot in &connection.shared.streams {
+        if let Ok(guard) = slot.lock()
+            && let Some(s) = guard.as_ref()
+        {
+            record_stream_delta(connection.process, s.channels(), -1);
         }
     }
     if connection.shared.event != 0 {
@@ -656,6 +683,16 @@ struct Stream {
 }
 
 impl Stream {
+    fn channels(&self) -> u32 {
+        if let Some(d) = &self.decoder {
+            d.channels() as u32
+        } else if let Some(c) = &self.converter {
+            c.channels as u32
+        } else {
+            1
+        }
+    }
+
     fn new(process: u32, channels: u32, start_pitch: f32) -> Option<Stream> {
         if !(1..=2).contains(&channels) {
             return None;

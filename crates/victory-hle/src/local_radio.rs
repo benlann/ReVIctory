@@ -40,7 +40,7 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, VK_CONTROL, VK_DOWN, VK_F10, VK_F12, VK_SHIFT, VK_UP,
 };
 
-use crate::modules::audio;
+use crate::modules::{apu, audio};
 use crate::title_settings::peek;
 
 /// `[+0xab760c8]`: `g_pLocalPlayerVehicle`.

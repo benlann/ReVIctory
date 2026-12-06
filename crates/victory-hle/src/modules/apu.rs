@@ -78,6 +78,18 @@ const MORE_OUTPUT_AVAILABLE: u32 = 4;
 /// The longest Opus packet duration at 48 kHz (120 ms).
 const MAX_FRAMES: usize = 5760;
 
+static ACTIVE_OPUS_STREAMS: AtomicU32 = AtomicU32::new(0);
+static ACTIVE_CONVERT_OPUS_STREAMS: AtomicU32 = AtomicU32::new(0);
+
+/// Returns `(active_decode_opus, active_decode_convert_opus)` stream counts.
+/// GTA V uses `DECODE_OPUS` for radio/music streams and `DECODE_CONVERT_OPUS` for voice/phone/cutscene dialogue.
+pub(crate) fn active_opus_counts() -> (u32, u32) {
+    (
+        ACTIVE_OPUS_STREAMS.load(Ordering::Relaxed),
+        ACTIVE_CONVERT_OPUS_STREAMS.load(Ordering::Relaxed),
+    )
+}
+
 #[repr(C)]
 pub struct ConnectInput {
     process: u32,
@@ -307,7 +319,12 @@ fn run(job: Job) {
                 } else {
                     match Stream::new(kind, channels, start_pitch) {
                         Some(s) => {
-                            tracing::debug!(stream, channels, "audio stream activated");
+                            tracing::debug!(stream, channels, kind, "audio stream activated");
+                            if kind == DECODE_OPUS {
+                                ACTIVE_OPUS_STREAMS.fetch_add(1, Ordering::Relaxed);
+                            } else if kind == DECODE_CONVERT_OPUS {
+                                ACTIVE_CONVERT_OPUS_STREAMS.fetch_add(1, Ordering::Relaxed);
+                            }
                             *state = Some(s);
                             S_OK
                         }
@@ -315,7 +332,15 @@ fn run(job: Job) {
                     }
                 };
             }
-            Command::Deactivate => *state = None,
+            Command::Deactivate => {
+                if state.take().is_some() {
+                    if kind == DECODE_OPUS {
+                        let _ = ACTIVE_OPUS_STREAMS.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_sub(1));
+                    } else if kind == DECODE_CONVERT_OPUS {
+                        let _ = ACTIVE_CONVERT_OPUS_STREAMS.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_sub(1));
+                    }
+                }
+            }
             Command::Reset { decoder_only } => {
                 if let Some(s) = state.as_mut() {
                     s.reset(decoder_only);
@@ -446,6 +471,14 @@ pub extern "system" fn XApuDisconnect(handle: *mut Connection) -> HRESULT {
             return S_OK;
         }
         std::thread::yield_now();
+    }
+    let leftover = connection.shared.streams.iter().filter(|s| s.lock().map(|g| g.is_some()).unwrap_or(false)).count() as u32;
+    if leftover > 0 {
+        if connection.process == DECODE_OPUS {
+            let _ = ACTIVE_OPUS_STREAMS.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| Some(n.saturating_sub(leftover)));
+        } else if connection.process == DECODE_CONVERT_OPUS {
+            let _ = ACTIVE_CONVERT_OPUS_STREAMS.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| Some(n.saturating_sub(leftover)));
+        }
     }
     if connection.shared.event != 0 {
         // SAFETY: our event.

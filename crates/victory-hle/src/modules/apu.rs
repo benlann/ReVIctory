@@ -96,22 +96,24 @@ fn alloc_stream_slot() -> Option<usize> {
     None
 }
 
-fn record_stream_packet(slot: Option<usize>, kind: u32, channels: u32, rms: f32) {
+fn record_stream_packet(slot: Option<usize>, stream_idx: usize, kind: u32, channels: u32, rms: f32) {
     if rms < 0.0015 {
         return;
     }
     let Some(idx) = slot else { return };
-    let now = apu_now_ms().max(2) & 0x0000_FFFF_FFFF_FFFF;
-    let packed = ((kind as u64) << 56) | ((channels as u64) << 48) | now;
+    let now = apu_now_ms().max(2) & 0x0000_00FF_FFFF_FFFF;
+    let s_id = (stream_idx.min(255)) as u64;
+    let packed = ((kind as u64) << 56) | ((channels as u64) << 48) | (s_id << 40) | now;
     STREAM_PACKETS[idx].store(packed, Ordering::Relaxed);
 }
 
-/// Returns `(live_decode_opus_stereo, live_convert_opus_stereo, live_voice_mono)`.
-pub(crate) fn opus_telemetry() -> (u32, u32, u32) {
-    let now = apu_now_ms();
+/// Returns `(live_decode_opus_stereo, live_convert_opus_stereo, live_voice_mono, radio_stream_mask)`.
+pub(crate) fn opus_telemetry() -> (u32, u32, u32, u32) {
+    let now = apu_now_ms() & 0x0000_00FF_FFFF_FFFF;
     let mut radio_stereo = 0u32;
     let mut conv_stereo = 0u32;
     let mut voice_mono = 0u32;
+    let mut radio_mask = 0u32;
     for slot in &STREAM_PACKETS {
         let v = slot.load(Ordering::Relaxed);
         if v <= 1 {
@@ -119,17 +121,21 @@ pub(crate) fn opus_telemetry() -> (u32, u32, u32) {
         }
         let kind = (v >> 56) as u32;
         let channels = ((v >> 48) & 0xff) as u32;
-        let last_ms = v & 0x0000_FFFF_FFFF_FFFF;
+        let s_id = ((v >> 40) & 0xff) as u32;
+        let last_ms = v & 0x0000_00FF_FFFF_FFFF;
         let age = now.saturating_sub(last_ms);
         if kind == DECODE_OPUS && channels == 2 && age < 350 {
             radio_stereo += 1;
+            if s_id < 32 {
+                radio_mask |= 1u32 << s_id;
+            }
         } else if kind == DECODE_CONVERT_OPUS && channels == 2 && age < 350 {
             conv_stereo += 1;
         } else if kind == DECODE_CONVERT_OPUS && channels == 1 && age < 600 {
             voice_mono += 1;
         }
     }
-    (radio_stereo, conv_stereo, voice_mono)
+    (radio_stereo, conv_stereo, voice_mono, radio_mask)
 }
 
 #[repr(C)]
@@ -393,7 +399,7 @@ fn run(job: Job) {
                         0.0
                     }
                 };
-                record_stream_packet(slot, kind, channels, rms);
+                record_stream_packet(slot, stream, kind, channels, rms);
             }
         }
     }

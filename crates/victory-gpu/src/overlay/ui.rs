@@ -6936,8 +6936,8 @@ fn radio_tab(ui: &mut egui::Ui, _state: &mut MenuState, _inspector: &mut Inspect
         ui.label(egui::RichText::new(status_label).size(11.0).strong().color(status_col));
         ui.label(
             egui::RichText::new(format!(
-                "  |  GTA Radio: {}  |  Voice: {}",
-                if snap.game_radio_active { "ON" } else { "OFF" }, snap.opus_voice
+                "  |  GTA Radio: {}  |  Mask: 0x{:04X}  |  Voice: {}",
+                if snap.game_radio_active { "ON" } else { "OFF" }, snap.opus_mask, snap.opus_voice
             ))
             .size(10.5)
             .color(DIM),

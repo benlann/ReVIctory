@@ -23,10 +23,12 @@ use windows::Win32::Media::MediaFoundation::{
     IMFAttributes,
     IMFMediaBuffer, IMFMediaType, IMFSample, IMFSourceReader, MF_MT_AUDIO_BITS_PER_SAMPLE,
     MF_MT_AUDIO_NUM_CHANNELS, MF_MT_AUDIO_SAMPLES_PER_SECOND, MF_MT_MAJOR_TYPE, MF_MT_SUBTYPE,
-    MF_SOURCE_READER_FIRST_AUDIO_STREAM, MF_SOURCE_READERF_ENDOFSTREAM, MF_VERSION,
+    MF_PD_DURATION, MF_SOURCE_READER_FIRST_AUDIO_STREAM, MF_SOURCE_READER_MEDIASOURCE,
+    MF_SOURCE_READERF_ENDOFSTREAM, MF_VERSION,
     MFAudioFormat_PCM, MFCreateMediaType, MFCreateSourceReaderFromURL, MFMediaType_Audio,
     MFShutdown, MFStartup, MFSTARTUP_NOSOCKET,
 };
+use windows::Win32::System::Com::StructuredStorage::PROPVARIANT;
 use windows::Win32::System::Com::{
     CLSCTX_ALL, COINIT_APARTMENTTHREADED, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx,
     CoTaskMemFree, CoUninitialize,
@@ -35,7 +37,7 @@ use windows::Win32::UI::Shell::{
     FOS_FORCEFILESYSTEM, FOS_PATHMUSTEXIST, FOS_PICKFOLDERS, FileOpenDialog, IFileOpenDialog,
     SIGDN_FILESYSPATH,
 };
-use windows::core::{HSTRING, IUnknown};
+use windows::core::{GUID, HSTRING, IUnknown};
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, VK_CONTROL, VK_DOWN, VK_F10, VK_F12, VK_SHIFT, VK_UP,
 };
@@ -61,6 +63,7 @@ static BROWSING: AtomicBool = AtomicBool::new(false);
 struct Track {
     title: String,
     path: PathBuf,
+    duration_ms: u64,
 }
 
 struct RadioState {
@@ -74,12 +77,15 @@ struct RadioState {
     opus_stereo: u32,
     opus_mono: u32,
     opus_voice: u32,
+    opus_mask: u32,
     engaged: bool,
     playing: bool,
     rng_state: u64,
     toast_text: String,
     toast_until: Option<Instant>,
     last_announced_idx: Option<usize>,
+    broadcast_origin: Instant,
+    broadcast_base_ms: u64,
 }
 
 impl RadioState {
@@ -104,14 +110,18 @@ impl RadioState {
             opus_stereo: 0,
             opus_mono: 0,
             opus_voice: 0,
+            opus_mask: 0,
             engaged: false,
             playing: false,
             rng_state: seed,
             toast_text: String::new(),
             toast_until: None,
             last_announced_idx: None,
+            broadcast_origin: Instant::now(),
+            broadcast_base_ms: 0,
         };
         st.scan_tracks();
+        st.randomize_broadcast_phase();
         st
     }
 
@@ -137,6 +147,59 @@ impl RadioState {
         }
         self.tracks = found;
         self.rebuild_order(None);
+        self.randomize_broadcast_phase();
+    }
+
+    fn total_playlist_ms(&self) -> u64 {
+        self.order
+            .iter()
+            .filter_map(|&idx| self.tracks.get(idx))
+            .map(|t| t.duration_ms.max(1_000))
+            .sum()
+    }
+
+    fn randomize_broadcast_phase(&mut self) {
+        let total = self.total_playlist_ms();
+        self.broadcast_origin = Instant::now();
+        self.broadcast_base_ms = if total > 0 {
+            self.next_rand() % total
+        } else {
+            0
+        };
+    }
+
+    fn sync_broadcast_to_cursor(&mut self, offset_ms: u64) {
+        let mut prefix_ms = 0u64;
+        for (pos, &idx) in self.order.iter().enumerate() {
+            if pos == self.cursor {
+                break;
+            }
+            if let Some(t) = self.tracks.get(idx) {
+                prefix_ms = prefix_ms.saturating_add(t.duration_ms.max(1_000));
+            }
+        }
+        self.broadcast_origin = Instant::now();
+        self.broadcast_base_ms = prefix_ms.saturating_add(offset_ms);
+    }
+
+    fn live_broadcast_position(&self) -> Option<(usize, PathBuf, String, u64)> {
+        let total = self.total_playlist_ms();
+        if total == 0 || self.order.is_empty() {
+            return None;
+        }
+        let elapsed = self.broadcast_origin.elapsed().as_millis() as u64;
+        let mut pos_ms = self.broadcast_base_ms.wrapping_add(elapsed) % total;
+        for (order_pos, &track_idx) in self.order.iter().enumerate() {
+            let Some(track) = self.tracks.get(track_idx) else { continue };
+            let dur = track.duration_ms.max(1_000);
+            if pos_ms < dur {
+                return Some((order_pos, track.path.clone(), track.title.clone(), pos_ms));
+            }
+            pos_ms -= dur;
+        }
+        let first_idx = self.order[0];
+        let track = self.tracks.get(first_idx)?;
+        Some((0, track.path.clone(), track.title.clone(), 0))
     }
 
     fn rebuild_order(&mut self, keep_track_idx: Option<usize>) {
@@ -220,6 +283,7 @@ impl RadioState {
             opus_stereo: self.opus_stereo,
             opus_mono: self.opus_mono,
             opus_voice: self.opus_voice,
+            opus_mask: self.opus_mask,
             engaged: self.engaged,
             mode: self.mode,
             shuffle: SHUFFLE.load(Relaxed),
@@ -243,7 +307,7 @@ fn state() -> &'static Mutex<RadioState> {
 }
 
 enum PlayerMsg {
-    LoadTrack(PathBuf),
+    LoadTrack { path: PathBuf, seek_ms: u64 },
     StopAndClear,
     SetPlaying(bool),
 }
@@ -348,7 +412,8 @@ fn collect_audio_files(dir: &Path, out: &mut Vec<Track>, depth: usize) {
                 .and_then(|s| s.to_str())
                 .unwrap_or("Unknown Track")
                 .to_owned();
-            out.push(Track { title, path });
+            let duration_ms = probe_track_duration_ms(&path);
+            out.push(Track { title, path, duration_ms });
         }
     }
 }
@@ -436,10 +501,8 @@ fn tick_controller(keys: &mut KeyEdges) {
     } else {
         false
     };
-    let (live_radio_stereo, live_conv_stereo, live_voice) = apu::opus_telemetry();
-    // Only count live packet-active `DECODE_OPUS` stereo streams (ignores idle pre-allocated slots).
+    let (live_radio_stereo, live_conv_stereo, live_voice, radio_mask) = apu::opus_telemetry();
     let game_radio_active = audio::radio_stream_active() || live_conv_stereo > 0;
-    // Mono `DECODE_CONVERT_OPUS` carries in-car character dialogue and phone calls.
     let dialogue_active = live_voice > 0;
 
     let mut st = state().lock().unwrap_or_else(|e| e.into_inner());
@@ -448,6 +511,7 @@ fn tick_controller(keys: &mut KeyEdges) {
     st.opus_stereo = live_radio_stereo;
     st.opus_mono = live_conv_stereo;
     st.opus_voice = live_voice;
+    st.opus_mask = radio_mask;
 
     for cmd in feed::take_radio_commands() {
         apply_command(&mut st, cmd);
@@ -506,14 +570,30 @@ fn tick_controller(keys: &mut KeyEdges) {
     if should_play != st.playing {
         st.playing = should_play;
         send_player(PlayerMsg::SetPlaying(should_play));
-        if should_play
-            && let Some(idx) = st.current_track_index()
-            && st.last_announced_idx != Some(idx)
-            && let Some(track) = st.tracks.get(idx).cloned()
-        {
-            st.last_announced_idx = Some(idx);
-            send_player(PlayerMsg::LoadTrack(track.path));
-            st.show_toast(format!("Now Playing: {}", track.title));
+        if should_play {
+            if st.mode == RadioMode::Manual {
+                if let Some(idx) = st.current_track_index()
+                    && st.last_announced_idx != Some(idx)
+                    && let Some(track) = st.tracks.get(idx).cloned()
+                {
+                    st.last_announced_idx = Some(idx);
+                    send_player(PlayerMsg::LoadTrack {
+                        path: track.path,
+                        seek_ms: 0,
+                    });
+                    st.show_toast(format!("Now Playing: {}", track.title));
+                }
+            } else if let Some((order_pos, path, title, seek_ms)) = st.live_broadcast_position() {
+                st.cursor = order_pos;
+                st.last_announced_idx = st.current_track_index();
+                send_player(PlayerMsg::LoadTrack { path, seek_ms });
+                if seek_ms >= 3_000 {
+                    let secs = seek_ms / 1_000;
+                    st.show_toast(format!("Now Playing: {} ({}:{:02})", title, secs / 60, secs % 60));
+                } else {
+                    st.show_toast(format!("Now Playing: {}", title));
+                }
+            }
         }
     }
 
@@ -540,7 +620,8 @@ fn apply_folder_change(st: &mut RadioState, new_dir: PathBuf) {
         && let Some(track) = st.tracks.get(idx).cloned()
     {
         st.last_announced_idx = Some(idx);
-        send_player(PlayerMsg::LoadTrack(track.path));
+        st.sync_broadcast_to_cursor(0);
+        send_player(PlayerMsg::LoadTrack { path: track.path, seek_ms: 0 });
         st.show_toast(format!("Loaded {} tracks — {}", st.tracks.len(), track.title));
     } else {
         st.show_toast(format!("Loaded {} tracks", st.tracks.len()));
@@ -574,7 +655,8 @@ fn apply_command(st: &mut RadioState, cmd: RadioCommand) {
                     && let Some(track) = st.current_track().cloned()
                 {
                     st.last_announced_idx = st.current_track_index();
-                    send_player(PlayerMsg::LoadTrack(track.path));
+                    st.sync_broadcast_to_cursor(0);
+                    send_player(PlayerMsg::LoadTrack { path: track.path, seek_ms: 0 });
                 }
             }
             if new_paused {
@@ -593,7 +675,8 @@ fn apply_command(st: &mut RadioState, cmd: RadioCommand) {
                 && let Some(track) = st.tracks.get(idx).cloned()
             {
                 st.last_announced_idx = Some(idx);
-                send_player(PlayerMsg::LoadTrack(track.path));
+                st.sync_broadcast_to_cursor(0);
+                send_player(PlayerMsg::LoadTrack { path: track.path, seek_ms: 0 });
                 st.show_toast(format!("Now Playing: {}", track.title));
             }
         }
@@ -604,7 +687,8 @@ fn apply_command(st: &mut RadioState, cmd: RadioCommand) {
                 && let Some(track) = st.tracks.get(idx).cloned()
             {
                 st.last_announced_idx = Some(idx);
-                send_player(PlayerMsg::LoadTrack(track.path));
+                st.sync_broadcast_to_cursor(0);
+                send_player(PlayerMsg::LoadTrack { path: track.path, seek_ms: 0 });
                 st.show_toast(format!("Now Playing: {}", track.title));
             }
         }
@@ -616,7 +700,8 @@ fn apply_command(st: &mut RadioState, cmd: RadioCommand) {
                 }
                 let track = st.tracks[track_idx].clone();
                 st.last_announced_idx = Some(track_idx);
-                send_player(PlayerMsg::LoadTrack(track.path));
+                st.sync_broadcast_to_cursor(0);
+                send_player(PlayerMsg::LoadTrack { path: track.path, seek_ms: 0 });
                 st.show_toast(format!("Now Playing: {}", track.title));
             }
         }
@@ -681,7 +766,8 @@ fn on_track_finished() {
         && let Some(track) = st.tracks.get(idx).cloned()
     {
         st.last_announced_idx = Some(idx);
-        send_player(PlayerMsg::LoadTrack(track.path));
+        st.sync_broadcast_to_cursor(0);
+        send_player(PlayerMsg::LoadTrack { path: track.path, seek_ms: 0 });
         if st.playing {
             st.show_toast(format!("Now Playing: {}", track.title));
         }
@@ -816,7 +902,33 @@ impl Drop for WaveOutDevice {
     }
 }
 
-fn open_mf_reader(path: &Path) -> Option<IMFSourceReader> {
+fn probe_track_duration_ms(path: &Path) -> u64 {
+    // SAFETY: initializes COM/MF briefly if needed on caller thread to read `MF_PD_DURATION`.
+    unsafe {
+        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+        let _ = MFStartup(MF_VERSION, MFSTARTUP_NOSOCKET);
+        let hpath = HSTRING::from(path.as_os_str());
+        let ms = MFCreateSourceReaderFromURL(&hpath, None::<&IMFAttributes>)
+            .ok()
+            .and_then(|reader| {
+                reader
+                    .GetPresentationAttribute(
+                        MF_SOURCE_READER_MEDIASOURCE.0 as u32,
+                        &MF_PD_DURATION,
+                    )
+                    .ok()
+            })
+            .map(|pv| {
+                let hns = pv.Anonymous.Anonymous.Anonymous.uhVal;
+                (hns / 10_000).max(1_000)
+            })
+            .unwrap_or(210_000);
+        let _ = MFShutdown();
+        ms
+    }
+}
+
+fn open_mf_reader(path: &Path, seek_ms: u64) -> Option<IMFSourceReader> {
     let hpath = HSTRING::from(path.as_os_str());
     // SAFETY: Media Foundation is initialized on this worker thread.
     let reader: IMFSourceReader = unsafe { MFCreateSourceReaderFromURL(&hpath, None::<&IMFAttributes>).ok()? };
@@ -835,6 +947,11 @@ fn open_mf_reader(path: &Path) -> Option<IMFSourceReader> {
                 &out_type,
             )
             .ok()?;
+        if seek_ms > 0 {
+            let pos_hns = (seek_ms as i64).saturating_mul(10_000);
+            let pos_var = PROPVARIANT::from(pos_hns);
+            let _ = reader.SetCurrentPosition(&GUID::zeroed(), &pos_var);
+        }
     }
     Some(reader)
 }
@@ -895,12 +1012,12 @@ fn audio_worker_main() {
     loop {
         for msg in take_player_msgs() {
             match msg {
-                PlayerMsg::LoadTrack(path) => {
+                PlayerMsg::LoadTrack { path, seek_ms } => {
                     pending_pcm.clear();
                     if let Some(dev) = device.as_mut() {
                         dev.reset();
                     }
-                    reader = open_mf_reader(&path);
+                    reader = open_mf_reader(&path, seek_ms);
                     if reader.is_none() {
                         tracing::warn!(path = %path.display(), "local radio: failed to open track");
                         on_track_finished();

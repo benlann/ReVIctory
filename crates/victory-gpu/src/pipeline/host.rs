@@ -645,7 +645,7 @@ impl HostPipeline {
         let any_stores = bound.iter().any(|s| s.translated().stores);
         let is_bake = bound
             .iter()
-            .any(|s| crate::draw::BAKE_PIXEL_SHADERS.contains(&s.shader.hash.as_str()));
+            .any(|s| crate::draw::DECORATION_BAKE_PIXEL_SHADERS.contains(&s.shader.hash.as_str()));
         let has_probe = bound.iter().any(|s| s.shader.probe.is_some());
         let needs_view_heap = bound
             .iter()

@@ -229,12 +229,47 @@ const BAKE_AHEAD: [u64; 2] = [12, 2];
 /// until something is new, the next bakes of the frame need no pass.
 static BAKE_SERVED: AtomicU64 = AtomicU64::new(0);
 
-/// The pixel shaders of the title's decoration bake (the title:
-/// `PS_BakeDecorations_*`), by the first 16 hex digits of their hash as the
-/// frame listings print it. They draw into a 256x256 corner of 2048x2048
-/// targets and name no texture in a table.
-pub(crate) const BAKE_PIXEL_SHADERS: [&str; 4] =
+/// The pixel shaders of the title's decoration bake whose draws upload the
+/// textures they sample ahead (`crate::bake`): the title's
+/// `PS_BakeDecorations_*` and the `PS_DecorationBlend_*` variants that were
+/// known when the list was written, by the first 16 hex digits of their hash
+/// as the frame listings print it. They draw into a 256x256 corner of
+/// 2048x2048 targets and name no texture in a table.
+pub(crate) const DECORATION_BAKE_PIXEL_SHADERS: [&str; 4] =
     ["c0a7fe77b1862e10", "0d1575a396dfe513", "b7cfd8dda91ebb6b", "280967ad158cee0b"];
+
+/// The pixel shaders whose draws write targets that later passes and frames
+/// read, so a draw with one dropped while its pipeline is being made loses
+/// that work for good (`crate::pipeline::lasting`): the decoration bake and
+/// the one-time passes, by the first 16 hex digits of their hash as the frame
+/// listings print it. Dropped once, their targets stay zeroed: black skin,
+/// crushed interiors, broken hair lighting.
+///
+/// Ported from gamingwithhomie/larp commit c048b3a (GPL-3.0-or-later), which
+/// added the two `PS_DecorationBlend_*` variants and the one-time env BRDF /
+/// area light / hair phase LUT passes (`e4d137db`) to its one list. LARP uses
+/// that list only for its lasting check; ours also picks the draws that upload
+/// their textures ahead ([`DECORATION_BAKE_PIXEL_SHADERS`]), so the two stay
+/// apart here: the LUT passes name no texture in a table. The names are the
+/// title's own, from `known-shaders.bin` of this build.
+pub(crate) const BAKE_PIXEL_SHADERS: [&str; 12] = [
+    // PS_BakeDecorations_*
+    "c0a7fe77b1862e10",
+    // PS_DecorationBlend_* (one-time character decoration passes, #335)
+    "0d1575a396dfe513",
+    "b7cfd8dda91ebb6b",
+    "280967ad158cee0b",
+    "fcee612943c008e0", // PS_DecorationBlend_0011_ff00f5de
+    "d126bcae5d5d8d26", // PS_DecorationBlend_0000_ff00f5de
+    // One-time env BRDF / area light / hair phase LUT integration (e4d137db, #335):
+    // dropped once, these targets stay zeroed (black skin, crushed interiors).
+    "a467d848ace5810d", // PS_IntegrateEnvBRDF
+    "8992ac65c3b6b5eb", // PS_IntegrateEnvBRDF_Beckmann
+    "f9b6e2728e0628b0", // PS_IntegrateEnvBRDF_ThinFilm
+    "1b86ffadd1d70850", // PS_IridescenceSpectralIntegration
+    "8919e24c5ce2816a", // PS_AreaLightIlluminance
+    "2a0d503ba0532798", // PS_AnisotropicPhaseFunction
+];
 
 /// Since the start: early runs of the texture pass, and those of them
 /// made for a bake draw.
@@ -3426,7 +3461,10 @@ impl State {
                 _ => None,
             }
         };
-        let stage = p.stages.iter().find(|s| BAKE_PIXEL_SHADERS.contains(&s.shader.hash.as_str()));
+        let stage = p
+            .stages
+            .iter()
+            .find(|s| DECORATION_BAKE_PIXEL_SHADERS.contains(&s.shader.hash.as_str()));
         let of = stage.map(|stage| {
             let t = stage.translated();
             (range(t, ResourceType::Cbv, 0), range(t, ResourceType::Srv, crate::bake::RECORD))

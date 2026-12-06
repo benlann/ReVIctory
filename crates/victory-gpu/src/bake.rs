@@ -1,15 +1,15 @@
 //! Which textures a draw of the title's decoration bake samples
 //! (`VICTORY_BAKE_PICKS`).
 //!
-//! The bake's pixel shaders (`crate::draw::BAKE_PIXEL_SHADERS`) pick their
-//! textures by index, and what is not on the card when one runs is baked as
-//! nothing, for good. So before each such draw the whole pass over the textures
-//! picked by index ran, in the draw's list: every slot that was due, or would
-//! be within twelve frames, of the 20,000 in the queue. While driving the title
-//! bakes all the time (a person or a vehicle that comes into view): some 1,000
-//! such draws in six minutes of play-20261128-170540, 396 stretches of 10 to 150
-//! ms each, the list they stood in and every list behind it waiting. 86 % of
-//! the submitting thread's stalls over 25 ms were these.
+//! The bake's pixel shaders (`crate::draw::DECORATION_BAKE_PIXEL_SHADERS`) pick
+//! their textures by index, and what is not on the card when one runs is baked
+//! as nothing, for good. So before each such draw the whole pass over the
+//! textures picked by index ran, in the draw's list: every slot that was due, or
+//! would be within twelve frames, of the 20,000 in the queue. While driving the
+//! title bakes all the time (a person or a vehicle that comes into view): some
+//! 1,000 such draws in six minutes of play-20261128-170540, 396 stretches of 10
+//! to 150 ms each, the list they stood in and every list behind it waiting. 86 %
+//! of the submitting thread's stalls over 25 ms were these.
 //!
 //! What the four programs sample is told by their draw's own constants (read
 //! from their code; they are known by the hash of it, so no other program is

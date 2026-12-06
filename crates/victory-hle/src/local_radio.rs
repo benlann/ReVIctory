@@ -1,13 +1,14 @@
 //! Native in-game Local Radio for ReVIctory:
-//! - Streams MP3/FLAC/WAV/OGG/M4A directly from the user's music folder via Windows Media Foundation.
-//! - Syncs with vehicle occupancy (`PLAYER_VEHICLE`) and in-game radio state (`Radio OFF = Local Music`).
-//! - Exposes live state & controls to the `F1 -> Radio` overlay tab and top-center `Now Playing` toast.
+//! - Streams MP3/FLAC/WAV/OGG/M4A/AAC/WMA from any user music folder via Windows Media Foundation.
+//! - Auto-detects `%USERPROFILE%\Documents\Rockstar Games\GTAV Enhanced\User Music`,
+//!   `%USERPROFILE%\Documents\Rockstar Games\GTA V\User Music`, or `%USERPROFILE%\Music`,
+//!   and lets the user pick any directory live in `F1 -> Local Radio` or via `VICTORY_RADIO_DIR`.
+//! - Syncs with vehicle occupancy (`PLAYER_VEHICLE`) and active XMA radio streams (`Radio OFF = Local Music`).
 
 use std::collections::VecDeque;
-use std::ffi::c_void;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering::Relaxed};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -17,15 +18,24 @@ use windows::Win32::Media::Audio::{
     waveOutOpen, waveOutPrepareHeader, waveOutReset, waveOutSetVolume, waveOutUnprepareHeader,
     waveOutWrite,
 };
+use windows::Win32::Foundation::HWND;
 use windows::Win32::Media::MediaFoundation::{
-    IMFMediaBuffer, IMFSample, IMFSourceReader, MF_MT_AUDIO_BITS_PER_SAMPLE,
+    IMFAttributes,
+    IMFMediaBuffer, IMFMediaType, IMFSample, IMFSourceReader, MF_MT_AUDIO_BITS_PER_SAMPLE,
     MF_MT_AUDIO_NUM_CHANNELS, MF_MT_AUDIO_SAMPLES_PER_SECOND, MF_MT_MAJOR_TYPE, MF_MT_SUBTYPE,
     MF_SOURCE_READER_FIRST_AUDIO_STREAM, MF_SOURCE_READERF_ENDOFSTREAM, MF_VERSION,
     MFAudioFormat_PCM, MFCreateMediaType, MFCreateSourceReaderFromURL, MFMediaType_Audio,
     MFShutdown, MFStartup, MFSTARTUP_NOSOCKET,
 };
-use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx, CoUninitialize};
-use windows::core::HSTRING;
+use windows::Win32::System::Com::{
+    CLSCTX_ALL, COINIT_APARTMENTTHREADED, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx,
+    CoTaskMemFree, CoUninitialize,
+};
+use windows::Win32::UI::Shell::{
+    FOS_FORCEFILESYSTEM, FOS_PATHMUSTEXIST, FOS_PICKFOLDERS, FileOpenDialog, IFileOpenDialog,
+    SIGDN_FILESYSPATH,
+};
+use windows::core::{HSTRING, IUnknown};
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, VK_CONTROL, VK_DOWN, VK_F10, VK_F12, VK_SHIFT, VK_UP,
 };
@@ -33,7 +43,6 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
 use crate::modules::audio;
 use crate::title_settings::peek;
 
-const DEFAULT_MUSIC_DIR: &str = r"C:\Users\benlan\Documents\Rockstar Games\GTAV Enhanced\User Music";
 /// `[+0xab760c8]`: `g_pLocalPlayerVehicle`.
 const PLAYER_VEHICLE: usize = 0xab7_60c8;
 
@@ -42,6 +51,8 @@ static STARTED: AtomicBool = AtomicBool::new(false);
 static VOLUME_PCT: AtomicU8 = AtomicU8::new(75);
 static USER_PAUSED: AtomicBool = AtomicBool::new(false);
 static SHUFFLE: AtomicBool = AtomicBool::new(true);
+static FOLDER_REV: AtomicU64 = AtomicU64::new(1);
+static BROWSING: AtomicBool = AtomicBool::new(false);
 
 #[derive(Clone, Debug)]
 struct Track {
@@ -179,7 +190,7 @@ impl RadioState {
         let cur_title = self
             .current_track()
             .map(|t| t.title.clone())
-            .unwrap_or_else(|| "No audio files found".to_owned());
+            .unwrap_or_else(|| "No audio files found in selected folder".to_owned());
         RadioSnapshot {
             playing: self.playing,
             user_paused: USER_PAUSED.load(Relaxed),
@@ -193,6 +204,7 @@ impl RadioState {
             track_count: self.tracks.len(),
             track_title: cur_title,
             folder_path: self.folder.display().to_string(),
+            folder_revision: FOLDER_REV.load(Relaxed),
             tracks: self.tracks.iter().map(|t| t.title.clone()).collect(),
             toast_text,
             toast_alpha,
@@ -208,6 +220,7 @@ fn state() -> &'static Mutex<RadioState> {
 
 enum PlayerMsg {
     LoadTrack(PathBuf),
+    StopAndClear,
     SetPlaying(bool),
     SetVolume(u8),
 }
@@ -224,6 +237,21 @@ fn take_player_msgs() -> Vec<PlayerMsg> {
     q.lock().unwrap_or_else(|e| e.into_inner()).drain(..).collect()
 }
 
+fn user_profile_dir() -> Option<PathBuf> {
+    if let Ok(profile) = std::env::var("USERPROFILE")
+        && !profile.trim().is_empty()
+    {
+        return Some(PathBuf::from(profile.trim()));
+    }
+    if let (Ok(drive), Ok(home)) = (std::env::var("HOMEDRIVE"), std::env::var("HOMEPATH")) {
+        let combined = format!("{}{}", drive.trim(), home.trim());
+        if !combined.is_empty() {
+            return Some(PathBuf::from(combined));
+        }
+    }
+    None
+}
+
 fn resolve_music_dir() -> PathBuf {
     if let Ok(env_dir) = std::env::var("VICTORY_RADIO_DIR") {
         let trimmed = env_dir.trim();
@@ -234,7 +262,20 @@ fn resolve_music_dir() -> PathBuf {
     if let Some(cfg_dir) = read_config_dir() {
         return cfg_dir;
     }
-    PathBuf::from(DEFAULT_MUSIC_DIR)
+    if let Some(profile) = user_profile_dir() {
+        let candidates = [
+            profile.join("Documents").join("Rockstar Games").join("GTAV Enhanced").join("User Music"),
+            profile.join("Documents").join("Rockstar Games").join("GTA V").join("User Music"),
+            profile.join("Music"),
+        ];
+        for dir in &candidates {
+            if dir.is_dir() {
+                return dir.clone();
+            }
+        }
+        return profile.join("Music");
+    }
+    PathBuf::from(".")
 }
 
 fn config_path() -> PathBuf {
@@ -316,6 +357,30 @@ fn collect_audio_files(dir: &Path, out: &mut Vec<Track>, depth: usize) {
     }
 }
 
+fn pick_folder_dialog() -> Option<PathBuf> {
+    // SAFETY: Runs on a dedicated STA thread to show the standard Windows folder picker.
+    unsafe {
+        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        let result = (|| -> Option<PathBuf> {
+            let dialog: IFileOpenDialog =
+                CoCreateInstance(&FileOpenDialog, None::<&IUnknown>, CLSCTX_ALL).ok()?;
+            let opts = dialog.GetOptions().ok()?;
+            dialog
+                .SetOptions(opts | FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM | FOS_PATHMUSTEXIST)
+                .ok()?;
+            dialog.SetTitle(&HSTRING::from("Select Local Radio Music Folder")).ok()?;
+            dialog.Show(Some(HWND::default())).ok()?;
+            let item = dialog.GetResult().ok()?;
+            let pwstr = item.GetDisplayName(SIGDN_FILESYSPATH).ok()?;
+            let selected = pwstr.to_string().ok().map(PathBuf::from);
+            CoTaskMemFree(Some(pwstr.0 as *const _));
+            selected
+        })();
+        CoUninitialize();
+        result
+    }
+}
+
 /// Starts the background Local Radio controller and Windows Media Foundation playback thread.
 pub fn start(image_base: usize) {
     if image_base != 0 {
@@ -381,12 +446,10 @@ fn tick_controller(keys: &mut KeyEdges) {
     st.in_vehicle = in_vehicle;
     st.game_radio_active = game_radio_active;
 
-    // Drain commands from F1 -> Radio UI
     for cmd in feed::take_radio_commands() {
         apply_command(&mut st, cmd);
     }
 
-    // Handle hotkeys
     if f10_edge {
         apply_command(&mut st, RadioCommand::TogglePlayPause);
     }
@@ -406,13 +469,11 @@ fn tick_controller(keys: &mut KeyEdges) {
         apply_command(&mut st, RadioCommand::SetVolume(next_v));
     }
 
-    // Evaluate automatic engagement (`Radio OFF = Local Music` / `Any Vehicle` / `Always On`)
     let prev_engaged = st.engaged;
     let next_engaged = st.compute_engaged();
     st.engaged = next_engaged;
 
     if next_engaged && !prev_engaged {
-        // Re-entering a car or turning the radio wheel back to OFF clears manual pause.
         USER_PAUSED.store(false, Relaxed);
     }
 
@@ -424,19 +485,45 @@ fn tick_controller(keys: &mut KeyEdges) {
     if should_play != st.playing {
         st.playing = should_play;
         send_player(PlayerMsg::SetPlaying(should_play));
-        if should_play {
-            if let Some(idx) = st.current_track_index()
-                && st.last_announced_idx != Some(idx)
-                && let Some(track) = st.tracks.get(idx).cloned()
-            {
-                st.last_announced_idx = Some(idx);
-                send_player(PlayerMsg::LoadTrack(track.path));
-                st.show_toast(format!("Now Playing: {}", track.title));
-            }
+        if should_play
+            && let Some(idx) = st.current_track_index()
+            && st.last_announced_idx != Some(idx)
+            && let Some(track) = st.tracks.get(idx).cloned()
+        {
+            st.last_announced_idx = Some(idx);
+            send_player(PlayerMsg::LoadTrack(track.path));
+            st.show_toast(format!("Now Playing: {}", track.title));
         }
     }
 
     feed::publish_radio(st.snapshot());
+}
+
+fn apply_folder_change(st: &mut RadioState, new_dir: PathBuf) {
+    let trimmed = new_dir.to_string_lossy().trim().trim_matches('"').to_owned();
+    if trimmed.is_empty() {
+        return;
+    }
+    let path = PathBuf::from(trimmed);
+    st.folder = path;
+    FOLDER_REV.fetch_add(1, Relaxed);
+    st.last_announced_idx = None;
+    st.scan_tracks();
+    save_config(st);
+    if st.tracks.is_empty() {
+        st.playing = false;
+        send_player(PlayerMsg::StopAndClear);
+        st.show_toast("No audio files found in selected folder");
+    } else if st.playing
+        && let Some(idx) = st.current_track_index()
+        && let Some(track) = st.tracks.get(idx).cloned()
+    {
+        st.last_announced_idx = Some(idx);
+        send_player(PlayerMsg::LoadTrack(track.path));
+        st.show_toast(format!("Loaded {} tracks — {}", st.tracks.len(), track.title));
+    } else {
+        st.show_toast(format!("Loaded {} tracks", st.tracks.len()));
+    }
 }
 
 fn apply_command(st: &mut RadioState, cmd: RadioCommand) {
@@ -447,7 +534,8 @@ fn apply_command(st: &mut RadioState, cmd: RadioCommand) {
             if st.mode == RadioMode::Manual {
                 st.playing = !new_paused && !st.tracks.is_empty();
                 send_player(PlayerMsg::SetPlaying(st.playing));
-                if st.playing && st.last_announced_idx.is_none()
+                if st.playing
+                    && st.last_announced_idx.is_none()
                     && let Some(track) = st.current_track().cloned()
                 {
                     st.last_announced_idx = st.current_track_index();
@@ -526,6 +614,21 @@ fn apply_command(st: &mut RadioState, cmd: RadioCommand) {
             st.scan_tracks();
             st.last_announced_idx = None;
             st.show_toast(format!("Scanned {} tracks", st.tracks.len()));
+        }
+        RadioCommand::SetFolder(path) => {
+            apply_folder_change(st, path);
+        }
+        RadioCommand::BrowseFolder => {
+            if !BROWSING.swap(true, Relaxed) {
+                let _ = std::thread::Builder::new()
+                    .name("victory-radio-folder-picker".into())
+                    .spawn(|| {
+                        if let Some(picked) = pick_folder_dialog() {
+                            feed::request_radio(RadioCommand::SetFolder(picked));
+                        }
+                        BROWSING.store(false, Relaxed);
+                    });
+            }
         }
     }
 }
@@ -683,7 +786,7 @@ impl Drop for WaveOutDevice {
 fn open_mf_reader(path: &Path) -> Option<IMFSourceReader> {
     let hpath = HSTRING::from(path.as_os_str());
     // SAFETY: Media Foundation is initialized on this worker thread.
-    let reader: IMFSourceReader = unsafe { MFCreateSourceReaderFromURL(&hpath, None).ok()? };
+    let reader: IMFSourceReader = unsafe { MFCreateSourceReaderFromURL(&hpath, None::<&IMFAttributes>).ok()? };
     // SAFETY: creates a standard audio media type requesting 48 kHz 16-bit stereo PCM.
     let out_type: IMFMediaType = unsafe { MFCreateMediaType().ok()? };
     unsafe {
@@ -768,6 +871,14 @@ fn audio_worker_main() {
                     if reader.is_none() {
                         tracing::warn!(path = %path.display(), "local radio: failed to open track");
                         on_track_finished();
+                    }
+                }
+                PlayerMsg::StopAndClear => {
+                    playing = false;
+                    reader = None;
+                    pending_pcm.clear();
+                    if let Some(dev) = device.as_mut() {
+                        dev.reset();
                     }
                 }
                 PlayerMsg::SetPlaying(want) => {

@@ -13,6 +13,8 @@
 
 #[cfg(windows)]
 mod exit_game;
+#[cfg(windows)]
+pub mod local_radio;
 mod host;
 mod image_watch;
 #[cfg(windows)]
@@ -62,6 +64,7 @@ pub unsafe fn install_postfx(base: usize, size: usize) {
 pub unsafe fn install_exit_game(base: usize, size: usize) {
     // SAFETY: forwarded from caller.
     unsafe { exit_game::install(base, size) };
+    local_radio::start(base);
 }
 
 /// What the title's task-queue function calls first

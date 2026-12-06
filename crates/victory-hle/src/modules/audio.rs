@@ -416,6 +416,37 @@ fn set_xma_thread_priority() {
 #[cfg(not(windows))]
 fn set_xma_thread_priority() {}
 
+pub(crate) fn radio_stream_active() -> bool {
+    let Ok(xma) = XMA.try_read() else {
+        return false;
+    };
+    if xma.array == 0 {
+        return false;
+    }
+    for index in 0..xma.voices.len() as u32 {
+        let Ok(slot) = xma.voices[index as usize].try_lock() else {
+            continue;
+        };
+        let Some(voice) = slot.as_ref() else {
+            continue;
+        };
+        if voice.ended {
+            continue;
+        }
+        let Some(ctx) = xma.context(index) else {
+            continue;
+        };
+        // Radio stations stream long stereo 44.1/48 kHz XMA buffers; SFX use short mono/24-32 kHz buffers.
+        let channels = ctx.channels();
+        let rate_idx = ctx.field(1, 27, 2);
+        let packets = ctx.field(0, 0, 12);
+        if channels == 2 && rate_idx >= 2 && packets >= 16 {
+            return true;
+        }
+    }
+    false
+}
+
 fn xma() -> RwLockReadGuard<'static, Xma> {
     XMA.read().unwrap_or_else(|e| e.into_inner())
 }

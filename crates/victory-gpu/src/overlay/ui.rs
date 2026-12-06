@@ -366,6 +366,7 @@ pub(crate) enum Tab {
     Graphics,
     Overlay,
     Cheats,
+    Radio,
     Tunables,
     Dev,
 }
@@ -376,6 +377,7 @@ const TABS: [(Tab, &str); 6] = [
     (Tab::Graphics, "Graphics"),
     (Tab::Overlay, "Overlay"),
     (Tab::Cheats, "Cheats"),
+    (Tab::Radio, "Radio"),
     (Tab::Tunables, "Tunables"),
     (Tab::Dev, "Dev"),
 ];
@@ -387,7 +389,7 @@ fn shown_tabs() -> impl Iterator<Item = (Tab, &'static str)> {
     let cheats = crate::live::CHEATS.get();
     let dev = crate::live::DEV_MODE.get();
     TABS.into_iter().filter(move |(t, _)| match t {
-        Tab::Cheats => cheats,
+        Tab::Cheats | Tab::Radio => cheats,
         Tab::Tunables | Tab::Dev => dev,
         _ => true,
     })
@@ -5785,6 +5787,7 @@ enum SidebarPage {
     Display,
     Graphics,
     Overlay,
+    Radio,
     Player,
     Vehicles,
     Weapons,
@@ -5797,10 +5800,11 @@ enum SidebarPage {
 }
 
 impl SidebarPage {
-    const ALL: [SidebarPage; 12] = [
+    const ALL: [SidebarPage; 13] = [
         SidebarPage::Display,
         SidebarPage::Graphics,
         SidebarPage::Overlay,
+        SidebarPage::Radio,
         SidebarPage::Player,
         SidebarPage::Vehicles,
         SidebarPage::Weapons,
@@ -5814,7 +5818,7 @@ impl SidebarPage {
 
     fn group(self) -> SidebarGroup {
         match self {
-            SidebarPage::Display | SidebarPage::Graphics | SidebarPage::Overlay => SidebarGroup::System,
+            SidebarPage::Display | SidebarPage::Graphics | SidebarPage::Overlay | SidebarPage::Radio => SidebarGroup::System,
             SidebarPage::Player
             | SidebarPage::Vehicles
             | SidebarPage::Weapons
@@ -5831,6 +5835,7 @@ impl SidebarPage {
             SidebarPage::Display => "Display & FPS",
             SidebarPage::Graphics => "Graphics Quality",
             SidebarPage::Overlay => "HUD & Overlay",
+            SidebarPage::Radio => "Local Radio",
             SidebarPage::Player => "Player & Wanted",
             SidebarPage::Vehicles => "Vehicles",
             SidebarPage::Weapons => "Weapons",
@@ -5848,6 +5853,7 @@ impl SidebarPage {
             SidebarPage::Display => "Frame rate cap, FSR upscaler & frame generation",
             SidebarPage::Graphics => "Live quality presets & engine graphics knobs",
             SidebarPage::Overlay => "F3 performance HUD, speedometer & menu layout",
+            SidebarPage::Radio => "In-vehicle local music player synced with radio state",
             SidebarPage::Player => "Survivability, abilities, wanted level & teleport",
             SidebarPage::Vehicles => "Vehicle physics toys & clickable class spawner",
             SidebarPage::Weapons => "Infinite ammo & live weapon loadout spawner",
@@ -5865,6 +5871,7 @@ impl SidebarPage {
             Tab::Display => SidebarPage::Display,
             Tab::Graphics => SidebarPage::Graphics,
             Tab::Overlay => SidebarPage::Overlay,
+            Tab::Radio => SidebarPage::Radio,
             Tab::Cheats => match state.cheat_subtab {
                 CheatSubTab::Player => SidebarPage::Player,
                 CheatSubTab::Vehicles => SidebarPage::Vehicles,
@@ -5884,6 +5891,7 @@ impl SidebarPage {
             SidebarPage::Display => state.tab = Tab::Display,
             SidebarPage::Graphics => state.tab = Tab::Graphics,
             SidebarPage::Overlay => state.tab = Tab::Overlay,
+            SidebarPage::Radio => state.tab = Tab::Radio,
             SidebarPage::Player => {
                 state.tab = Tab::Cheats;
                 state.cheat_subtab = CheatSubTab::Player;
@@ -6394,6 +6402,7 @@ pub(crate) fn menu(ctx: &egui::Context, stats: &Stats, state: &mut MenuState, am
                             Tab::Graphics => graphics_tab(ui, state, &mut inspector),
                             Tab::Overlay => overlay_tab(ui, state, &mut inspector),
                             Tab::Cheats => cheats_tab(ui, state, &mut inspector),
+                            Tab::Radio => radio_tab(ui, state, &mut inspector),
                             Tab::Tunables => tunables_tab(ui, state, &mut inspector),
                             Tab::Dev => dev_tab(ui, stats, actions, state, ambient_on, &mut inspector),
                         }
@@ -6842,4 +6851,201 @@ pub(crate) mod tests {
             }
         }
     }
+}
+
+pub(crate) fn local_radio_toast(ctx: &egui::Context, hud_shown: bool) {
+    let snap = super::feed::radio_snapshot();
+    let Some(text) = snap.toast_text else {
+        return;
+    };
+    let alpha = snap.toast_alpha.clamp(0.0, 1.0);
+    if alpha <= 0.01 {
+        return;
+    }
+    let top_ticker = hud_shown
+        && crate::live::hud_style() == HudStyle::Ticker
+        && matches!(crate::live::hud_corner(), HudCorner::TopLeft | HudCorner::TopRight);
+    let top_y = if top_ticker { 92.0 } else { 48.0 };
+    let accent = fade_color(if snap.playing { TEAL } else { AMBER }, alpha);
+    let bg = rgba_f(11, 12, 15, 0.90 * alpha);
+    let border = fade_color(BORDER_GLASS, alpha);
+    let text_col = fade_color(TEXT, alpha);
+
+    egui::Area::new(egui::Id::new("victory local radio toast"))
+        .anchor(Align2::CENTER_TOP, vec2(0.0, top_y))
+        .interactable(false)
+        .order(egui::Order::Foreground)
+        .show(ctx, |ui| {
+            egui::Frame::NONE
+                .fill(bg)
+                .stroke(Stroke::new(1.0_f32, border))
+                .corner_radius(egui::CornerRadius::same(10))
+                .inner_margin(egui::Margin::symmetric(14, 7))
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.label(egui::RichText::new("RADIO").size(10.5).strong().color(accent));
+                        ui.add_space(6.0);
+                        ui.label(egui::RichText::new(text).size(12.0).color(text_col));
+                    });
+                });
+        });
+}
+
+fn radio_tab(ui: &mut egui::Ui, _state: &mut MenuState, _inspector: &mut InspectorInfo) {
+    use super::feed::{RadioCommand, RadioMode};
+    let snap = super::feed::radio_snapshot();
+
+    ui.label(egui::RichText::new("LOCAL CAR RADIO").size(13.0).strong().color(TEXT));
+    ui.label(
+        egui::RichText::new("Auto-plays your music folder in vehicles when the radio wheel is OFF (F10 Play/Pause, F12 Next, Shift+F12 Prev, Ctrl+Up/Down Vol).")
+            .size(11.0)
+            .color(DIM),
+    );
+    ui.add_space(6.0);
+
+    let (status_label, status_col) = if snap.playing {
+        ("PLAYING", TEAL)
+    } else if snap.game_radio_active {
+        ("PAUSED (GTA STATION ACTIVE)", AMBER)
+    } else if !snap.in_vehicle && snap.mode != RadioMode::AlwaysOn && snap.mode != RadioMode::Manual {
+        ("PAUSED (ON FOOT)", DIM)
+    } else {
+        ("PAUSED", AMBER)
+    };
+
+    egui::Frame::NONE
+        .fill(rgba_f(18, 20, 26, 0.85))
+        .stroke(Stroke::new(1.0_f32, BORDER_GLASS))
+        .corner_radius(egui::CornerRadius::same(10))
+        .inner_margin(egui::Margin::same(10))
+        .show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.label(egui::RichText::new(status_label).size(11.0).strong().color(status_col));
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.label(
+                        egui::RichText::new(format!(
+                            "Track {} / {}",
+                            if snap.track_count == 0 { 0 } else { snap.track_index + 1 },
+                            snap.track_count
+                        ))
+                        .size(11.0)
+                        .color(DIM),
+                    );
+                });
+            });
+            ui.add_space(4.0);
+            ui.label(egui::RichText::new(&snap.track_title).size(13.5).strong().color(TEXT));
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                if ui.button("Prev (Shift+F12)").clicked() {
+                    super::feed::request_radio(RadioCommand::Prev);
+                }
+                let pp = if snap.playing { "Pause (F10)" } else { "Play (F10)" };
+                if ui.button(pp).clicked() {
+                    super::feed::request_radio(RadioCommand::TogglePlayPause);
+                }
+                if ui.button("Next (F12)").clicked() {
+                    super::feed::request_radio(RadioCommand::Next);
+                }
+                let sh = if snap.shuffle { "Shuffle: ON" } else { "Shuffle: OFF" };
+                if ui.button(sh).clicked() {
+                    super::feed::request_radio(RadioCommand::ToggleShuffle);
+                }
+                if ui.button("Rescan").clicked() {
+                    super::feed::request_radio(RadioCommand::Rescan);
+                }
+            });
+        });
+
+    ui.add_space(6.0);
+
+    egui::Frame::NONE
+        .fill(rgba_f(18, 20, 26, 0.85))
+        .stroke(Stroke::new(1.0_f32, BORDER_GLASS))
+        .corner_radius(egui::CornerRadius::same(10))
+        .inner_margin(egui::Margin::same(10))
+        .show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.label(egui::RichText::new("Radio Volume").size(12.0).color(TEXT));
+                let mut vol = f32::from(snap.volume);
+                if ui.add(egui::Slider::new(&mut vol, 0.0..=100.0).suffix("%")).changed() {
+                    super::feed::request_radio(RadioCommand::SetVolume(vol.round() as u8));
+                }
+            });
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                ui.label(egui::RichText::new("Trigger Mode").size(12.0).color(TEXT));
+                for m in RadioMode::ALL {
+                    if ui.selectable_label(snap.mode == m, m.label()).clicked() {
+                        super::feed::request_radio(RadioCommand::SetMode(m));
+                    }
+                }
+            });
+            ui.add_space(6.0);
+            let dir_id = egui::Id::new("local_radio_dir_buf");
+            let rev_id = egui::Id::new("local_radio_dir_rev");
+            let (mut dir_buf, last_rev) = ui.data_mut(|d| {
+                let rev = d.get_temp::<u64>(rev_id).unwrap_or(0);
+                let buf = d.get_temp::<String>(dir_id).unwrap_or_default();
+                (buf, rev)
+            });
+            if last_rev != snap.folder_revision {
+                dir_buf = snap.folder_path.clone();
+                ui.data_mut(|d| {
+                    d.insert_temp(rev_id, snap.folder_revision);
+                    d.insert_temp(dir_id, dir_buf.clone());
+                });
+            }
+            ui.horizontal(|ui| {
+                ui.label(egui::RichText::new("Music Folder").size(12.0).color(TEXT));
+                let resp = ui.add(
+                    egui::TextEdit::singleline(&mut dir_buf)
+                        .desired_width(280.0)
+                        .hint_text("Path to MP3 / FLAC / WAV / OGG / M4A folder..."),
+                );
+                if resp.changed() {
+                    ui.data_mut(|d| d.insert_temp(dir_id, dir_buf.clone()));
+                }
+                if ui.button("Apply").clicked() {
+                    super::feed::request_radio(RadioCommand::SetFolder(std::path::PathBuf::from(&dir_buf)));
+                }
+                if ui.button("Browse...").clicked() {
+                    super::feed::request_radio(RadioCommand::BrowseFolder);
+                }
+            });
+        });
+
+    ui.add_space(6.0);
+    let filter_id = egui::Id::new("local_radio_filter_buf");
+    let mut filter_buf = ui.data_mut(|d| d.get_temp::<String>(filter_id).unwrap_or_default());
+    ui.horizontal(|ui| {
+        ui.label(egui::RichText::new("LIBRARY TRACKS").size(11.5).strong().color(TEXT));
+        ui.add_space(8.0);
+        if ui
+            .add(
+                egui::TextEdit::singleline(&mut filter_buf)
+                    .desired_width(220.0)
+                    .hint_text("Filter tracks..."),
+            )
+            .changed()
+        {
+            ui.data_mut(|d| d.insert_temp(filter_id, filter_buf.clone()));
+        }
+    });
+    let q = filter_buf.trim().to_ascii_lowercase();
+    egui::ScrollArea::vertical()
+        .id_salt("local_radio_tracks")
+        .max_height(210.0)
+        .show(ui, |ui| {
+            for (idx, title) in snap.tracks.iter().enumerate() {
+                if !q.is_empty() && !title.to_ascii_lowercase().contains(&q) {
+                    continue;
+                }
+                let selected = idx == snap.track_index;
+                let label = format!("{:>3}. {}", idx + 1, title);
+                if ui.selectable_label(selected, label).clicked() {
+                    super::feed::request_radio(RadioCommand::SelectTrack(idx));
+                }
+            }
+        });
 }

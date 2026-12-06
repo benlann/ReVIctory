@@ -704,6 +704,7 @@ impl Panel {
             if let Some(ref b) = banner {
                 ui::pipeline_compile_banner(ctx, b, hud);
             }
+            ui::local_radio_toast(ctx, hud);
             if speedo {
                 let telemetry = overlay::feed::vehicle_telemetry();
                 if telemetry.in_vehicle {

@@ -1483,3 +1483,126 @@ mod tests {
         assert_eq!(last_outcome(Cheat::WantedDown), Some((Outcome::Refused, "Cheats were turned off.".to_owned())));
     }
 }
+
+// ---------------------------------------------------------------------------
+// Local Radio bridge (`victory_hle::local_radio` <-> `F1 -> Local Radio` tab)
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RadioMode {
+    RadioOff,
+    AnyVehicle,
+    AlwaysOn,
+    Manual,
+}
+
+impl RadioMode {
+    pub const ALL: [Self; 4] = [Self::RadioOff, Self::AnyVehicle, Self::AlwaysOn, Self::Manual];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::RadioOff => "Radio OFF = Local Music",
+            Self::AnyVehicle => "Any Vehicle",
+            Self::AlwaysOn => "Always On (Headphones)",
+            Self::Manual => "Manual Only",
+        }
+    }
+
+    pub fn as_str_key(self) -> &'static str {
+        match self {
+            Self::RadioOff => "off",
+            Self::AnyVehicle => "vehicle",
+            Self::AlwaysOn => "always",
+            Self::Manual => "manual",
+        }
+    }
+
+    pub fn from_str_key(s: &str) -> Self {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "vehicle" => Self::AnyVehicle,
+            "always" => Self::AlwaysOn,
+            "manual" => Self::Manual,
+            _ => Self::RadioOff,
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct RadioSnapshot {
+    pub playing: bool,
+    pub user_paused: bool,
+    pub in_vehicle: bool,
+    pub game_radio_active: bool,
+    pub engaged: bool,
+    pub mode: RadioMode,
+    pub shuffle: bool,
+    pub volume: u8,
+    pub track_index: usize,
+    pub track_count: usize,
+    pub track_title: String,
+    pub folder_path: String,
+    pub folder_revision: u64,
+    pub tracks: Vec<String>,
+    pub toast_text: Option<String>,
+    pub toast_alpha: f32,
+}
+
+impl Default for RadioSnapshot {
+    fn default() -> Self {
+        Self {
+            playing: false,
+            user_paused: false,
+            in_vehicle: false,
+            game_radio_active: false,
+            engaged: false,
+            mode: RadioMode::RadioOff,
+            shuffle: true,
+            volume: 75,
+            track_index: 0,
+            track_count: 0,
+            track_title: "Waiting for game...".to_owned(),
+            folder_path: String::new(),
+            folder_revision: 0,
+            tracks: Vec::new(),
+            toast_text: None,
+            toast_alpha: 0.0,
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub enum RadioCommand {
+    TogglePlayPause,
+    Next,
+    Prev,
+    SelectTrack(usize),
+    SetVolume(u8),
+    SetMode(RadioMode),
+    ToggleShuffle,
+    Rescan,
+    SetFolder(std::path::PathBuf),
+    BrowseFolder,
+}
+
+static RADIO_SNAP: Mutex<Option<RadioSnapshot>> = Mutex::new(None);
+static RADIO_CMDS: Mutex<Vec<RadioCommand>> = Mutex::new(Vec::new());
+
+pub fn publish_radio(snap: RadioSnapshot) {
+    *RADIO_SNAP.lock().unwrap_or_else(|e| e.into_inner()) = Some(snap);
+}
+
+pub(crate) fn radio_snapshot() -> RadioSnapshot {
+    RADIO_SNAP
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
+        .unwrap_or_default()
+}
+
+pub fn request_radio(cmd: RadioCommand) {
+    RADIO_CMDS.lock().unwrap_or_else(|e| e.into_inner()).push(cmd);
+}
+
+pub fn take_radio_commands() -> Vec<RadioCommand> {
+    std::mem::take(&mut *RADIO_CMDS.lock().unwrap_or_else(|e| e.into_inner()))
+}

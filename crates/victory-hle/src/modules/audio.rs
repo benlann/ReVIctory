@@ -423,6 +423,7 @@ pub(crate) fn radio_stream_active() -> bool {
     if xma.array == 0 {
         return false;
     }
+    let mut streaming_mono_voices = 0usize;
     for index in 0..xma.voices.len() as u32 {
         let Ok(slot) = xma.voices[index as usize].try_lock() else {
             continue;
@@ -436,15 +437,22 @@ pub(crate) fn radio_stream_active() -> bool {
         let Some(ctx) = xma.context(index) else {
             continue;
         };
-        // Radio stations stream long stereo 44.1/48 kHz XMA buffers; SFX use short mono/24-32 kHz buffers.
+        // Radio stations stream non-looping (`loop_count == 0`) 32/44.1/48 kHz XMA buffers
+        // either as a stereo voice or paired L/R mono stream slots, sustained > 450 ms.
+        // Engine/ambient loops set `loop_count == 255`; one-shot SFX finish within ~400 ms.
         let channels = ctx.channels();
         let rate_idx = ctx.field(1, 27, 2);
-        let packets = ctx.field(0, 0, 12);
-        if channels == 2 && rate_idx >= 2 && packets >= 16 {
-            return true;
+        let loop_count = ctx.field(0, 12, 8);
+        let sustained = voice.trace.frames >= 4
+            && voice.trace.since.elapsed() >= std::time::Duration::from_millis(450);
+        if loop_count == 0 && rate_idx >= 1 && sustained {
+            if channels == 2 {
+                return true;
+            }
+            streaming_mono_voices += 1;
         }
     }
-    false
+    streaming_mono_voices >= 2
 }
 
 fn xma() -> RwLockReadGuard<'static, Xma> {

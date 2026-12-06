@@ -61,7 +61,7 @@ struct Track {
 }
 
 struct RadioState {
-    folder: PathBuf,
+    folder: Option<PathBuf>,
     tracks: Vec<Track>,
     order: Vec<usize>,
     cursor: usize,
@@ -115,15 +115,17 @@ impl RadioState {
 
     fn scan_tracks(&mut self) {
         let mut found = Vec::new();
-        collect_audio_files(&self.folder, &mut found, 0);
-        found.sort_by(|a, b| a.title.to_lowercase().cmp(&b.title.to_lowercase()));
+        if let Some(dir) = self.folder.as_ref() {
+            collect_audio_files(dir, &mut found, 0);
+            found.sort_by(|a, b| a.title.to_lowercase().cmp(&b.title.to_lowercase()));
+            tracing::info!(
+                dir = %dir.display(),
+                tracks = found.len(),
+                "local radio: scanned music library"
+            );
+        }
         self.tracks = found;
         self.rebuild_order(None);
-        tracing::info!(
-            dir = %self.folder.display(),
-            tracks = self.tracks.len(),
-            "local radio: scanned music library"
-        );
     }
 
     fn rebuild_order(&mut self, keep_track_idx: Option<usize>) {
@@ -190,7 +192,13 @@ impl RadioState {
         let cur_title = self
             .current_track()
             .map(|t| t.title.clone())
-            .unwrap_or_else(|| "No audio files found in selected folder".to_owned());
+            .unwrap_or_else(|| {
+                if self.folder.is_none() {
+                    "No music folder selected — click Browse... to choose a folder".to_owned()
+                } else {
+                    "No audio files found in selected folder".to_owned()
+                }
+            });
         RadioSnapshot {
             playing: self.playing,
             user_paused: USER_PAUSED.load(Relaxed),
@@ -203,7 +211,7 @@ impl RadioState {
             track_index: cur_idx,
             track_count: self.tracks.len(),
             track_title: cur_title,
-            folder_path: self.folder.display().to_string(),
+            folder_path: self.folder.as_ref().map(|p| p.display().to_string()).unwrap_or_default(),
             folder_revision: FOLDER_REV.load(Relaxed),
             tracks: self.tracks.iter().map(|t| t.title.clone()).collect(),
             toast_text,
@@ -237,45 +245,14 @@ fn take_player_msgs() -> Vec<PlayerMsg> {
     q.lock().unwrap_or_else(|e| e.into_inner()).drain(..).collect()
 }
 
-fn user_profile_dir() -> Option<PathBuf> {
-    if let Ok(profile) = std::env::var("USERPROFILE")
-        && !profile.trim().is_empty()
-    {
-        return Some(PathBuf::from(profile.trim()));
-    }
-    if let (Ok(drive), Ok(home)) = (std::env::var("HOMEDRIVE"), std::env::var("HOMEPATH")) {
-        let combined = format!("{}{}", drive.trim(), home.trim());
-        if !combined.is_empty() {
-            return Some(PathBuf::from(combined));
-        }
-    }
-    None
-}
-
-fn resolve_music_dir() -> PathBuf {
+fn resolve_music_dir() -> Option<PathBuf> {
     if let Ok(env_dir) = std::env::var("VICTORY_RADIO_DIR") {
         let trimmed = env_dir.trim();
         if !trimmed.is_empty() {
-            return PathBuf::from(trimmed);
+            return Some(PathBuf::from(trimmed));
         }
     }
-    if let Some(cfg_dir) = read_config_dir() {
-        return cfg_dir;
-    }
-    if let Some(profile) = user_profile_dir() {
-        let candidates = [
-            profile.join("Documents").join("Rockstar Games").join("GTAV Enhanced").join("User Music"),
-            profile.join("Documents").join("Rockstar Games").join("GTA V").join("User Music"),
-            profile.join("Music"),
-        ];
-        for dir in &candidates {
-            if dir.is_dir() {
-                return dir.clone();
-            }
-        }
-        return profile.join("Music");
-    }
-    PathBuf::from(".")
+    read_config_dir()
 }
 
 fn config_path() -> PathBuf {
@@ -317,9 +294,10 @@ fn load_config() -> (RadioMode, u8, bool) {
 }
 
 fn save_config(st: &RadioState) {
+    let dir_str = st.folder.as_ref().map(|p| p.display().to_string()).unwrap_or_default();
     let body = format!(
         "dir={}\nmode={}\nvolume={}\nshuffle={}\n",
-        st.folder.display(),
+        dir_str,
         st.mode.as_str_key(),
         VOLUME_PCT.load(Relaxed),
         u8::from(SHUFFLE.load(Relaxed))
@@ -505,7 +483,7 @@ fn apply_folder_change(st: &mut RadioState, new_dir: PathBuf) {
         return;
     }
     let path = PathBuf::from(trimmed);
-    st.folder = path;
+    st.folder = Some(path);
     FOLDER_REV.fetch_add(1, Relaxed);
     st.last_announced_idx = None;
     st.scan_tracks();

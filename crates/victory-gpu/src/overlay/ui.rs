@@ -7001,7 +7001,7 @@ fn radio_tab(ui: &mut egui::Ui, _state: &mut MenuState, _inspector: &mut Inspect
                 let resp = ui.add(
                     egui::TextEdit::singleline(&mut dir_buf)
                         .desired_width(280.0)
-                        .hint_text("Path to MP3 / FLAC / WAV / OGG / M4A folder..."),
+                        .hint_text("Click Browse... or paste path to music folder..."),
                 );
                 if resp.changed() {
                     ui.data_mut(|d| d.insert_temp(dir_id, dir_buf.clone()));

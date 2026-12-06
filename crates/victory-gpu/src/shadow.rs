@@ -130,6 +130,19 @@ pub(crate) struct Shadow {
     /// `0` if uncached. Avoids `ALLOCS.read()` / `BTreeMap` lookups on every
     /// `asked_ahead` / `refresh` / `nothing_new` / `update` call.
     recomp_dedicated_cache: AtomicU64,
+    /// The registration number of the title's allocation the copy was last
+    /// taken whole from (`crate::recomp_mem::dedicated_tenant`; 0: none).
+    recomp_tenant: AtomicU64,
+    /// Whether shaders write the copy in undeclared writes where the
+    /// title's CPU writes too (`crate::recomp_mem::keep_stores`): 0: not
+    /// known to; 1: yes, and refreshes take only the words the title
+    /// changed; else `(bucket generation << 2) | 2`: looked, and only
+    /// allocations the CPU does not write were there.
+    stores: AtomicU64,
+    /// For such a copy that is not in the card's memory: title memory's
+    /// bytes as the copy last took them (the copy itself holds the shaders'
+    /// bytes among them).
+    title_ref: Mutex<Option<Box<[u8]>>>,
     /// R2 early-copy vs active-flight coordination:
     /// - `0`: idle (no active flight or lane submission holds it, and no early
     ///   prep worker is copying into it).
@@ -4528,20 +4541,45 @@ impl Shadow {
     /// its initial creation upload (`init_synced`).
     #[inline(always)]
     pub(crate) fn is_recomp_gpu_only_synced(&self) -> bool {
+        self.recomp_state() == 1
+    }
+
+    /// What surgical recomp [mem] says of this dedicated copy, once it was
+    /// taken whole: 0: nothing (its refreshes run as any copy's); 1: its
+    /// range lies in an allocation the title marked GPU-only and the copy
+    /// was taken from that very allocation (refreshes are skipped); 2: it
+    /// lies in such an allocation, but one registered since the copy was
+    /// taken (`crate::recomp_mem::tenant_fix`): the title freed the memory
+    /// and gave it out again, and the copy is taken whole once more
+    /// ([`Shadow::update`]).
+    #[inline(always)]
+    fn recomp_state(&self) -> u8 {
         if self.window || !self.init_synced.load(Ordering::Acquire) {
-            return false;
+            return 0;
         }
         if let Some(bgen) = crate::recomp_mem::range_bucket_gen(self.start, self.len) {
             let cached = self.recomp_dedicated_cache.load(Ordering::Relaxed);
-            if cached != 0 && (cached >> 1) == bgen {
-                return (cached & 1) != 0;
+            if cached != 0 && (cached >> 2) == bgen & (u64::MAX >> 2) {
+                return (cached & 3) as u8;
             }
-            let val = crate::recomp_mem::is_gpu_only_dedicated(self.start, self.len);
+            let val = self.recomp_state_now();
             self.recomp_dedicated_cache
-                .store((bgen << 1) | u64::from(val), Ordering::Relaxed);
+                .store((bgen << 2) | u64::from(val), Ordering::Relaxed);
             return val;
         }
-        crate::recomp_mem::is_gpu_only_dedicated(self.start, self.len)
+        self.recomp_state_now()
+    }
+
+    /// [`Shadow::recomp_state`], asked of the allocations.
+    fn recomp_state_now(&self) -> u8 {
+        if !crate::recomp_mem::tenant_fix() {
+            return u8::from(crate::recomp_mem::is_gpu_only_dedicated(self.start, self.len));
+        }
+        match crate::recomp_mem::dedicated_tenant(self.start, self.len) {
+            None => 0,
+            Some(serial) if serial == self.recomp_tenant.load(Ordering::Acquire) => 1,
+            Some(_) => 2,
+        }
     }
 
     /// not of memory that is not watched, nor of view memory, which the
@@ -4707,6 +4745,9 @@ impl Shadow {
             gpu_only: crate::watch::gpu_only(start as usize, (start + len) as usize),
             init_synced: AtomicBool::new(false),
             recomp_dedicated_cache: AtomicU64::new(0),
+            recomp_tenant: AtomicU64::new(0),
+            stores: AtomicU64::new(0),
+            title_ref: Mutex::default(),
             early_state: std::sync::atomic::AtomicI32::new(0),
             shared_cap: 0,
             wc: std::sync::atomic::AtomicU8::new(0),
@@ -4877,7 +4918,11 @@ impl Shadow {
 
     fn defer_filtered_write(self: &Arc<Self>, list: &HostList, address: u64, len: u64) {
         match crate::recomp_mem::filter_gpu_write(address, len, !self.window, self.start, self.len) {
-            crate::recomp_mem::WriteFilter::SkipAll => {}
+            crate::recomp_mem::WriteFilter::SkipAll => {
+                if crate::recomp_mem::keep_stores() && self.stores.load(Ordering::Relaxed) != 1 {
+                    self.undeclared_store(address, len);
+                }
+            }
             crate::recomp_mem::WriteFilter::KeepWhole => {
                 list.defer_gpu_write(self, address as usize, len as usize);
             }
@@ -5640,8 +5685,29 @@ impl Shadow {
             return 0;
         }
         let began = std::time::Instant::now();
-        let copied = self.update_in(from, to);
+        // The copy's memory is another allocation's by now (the title freed
+        // it and gave the addresses out again): the copy is taken whole, as
+        // a new one would be, whatever part of it is asked for. (Not while
+        // shaders write it: then at a later refresh.)
+        let anew = (self.recomp_state() == 2 && !self.pending_any.load(Ordering::Acquire))
+            .then(|| crate::recomp_mem::dedicated_tenant(self.start, self.len))
+            .flatten();
+        let copied = match anew {
+            Some(serial) => {
+                use std::sync::atomic::Ordering::Relaxed;
+                let n = self.copy(start, end);
+                self.recomp_tenant.store(serial, Ordering::Release);
+                self.recomp_dedicated_cache.store(0, Relaxed);
+                crate::recomp_mem::TENANT[0].fetch_add(1, Relaxed);
+                crate::recomp_mem::TENANT[1].fetch_add(n as u64, Relaxed);
+                crate::recomp_mem::TENANT[2].fetch_add(1, Relaxed);
+                n
+            }
+            None => self.update_in(from, to),
+        };
         if !self.window && !self.init_synced.load(Ordering::Relaxed) && from <= start && to >= end {
+            self.recomp_tenant
+                .store(crate::recomp_mem::dedicated_tenant(self.start, self.len).unwrap_or(0), Ordering::Release);
             self.init_synced.store(true, Ordering::Release);
         }
         crate::recomp_mem::mark_gpu_only_synced(from as u64, to as u64);
@@ -5723,6 +5789,10 @@ impl Shadow {
         if crate::recomp_mem::is_gpu_only_range_synced(address as u64, len as u64) {
             return true;
         }
+        // The title gave the copy's memory out again: taken anew.
+        if self.recomp_state() == 2 {
+            return false;
+        }
         let (start, end) = (self.start as usize, (self.start + self.len) as usize);
         let (from, to) = (address.max(start), (address + len).min(end));
         if from >= to {
@@ -5770,6 +5840,10 @@ impl Shadow {
         }
         if crate::recomp_mem::is_gpu_only_range_synced(address as u64, len as u64) {
             return true;
+        }
+        // The title gave the copy's memory out again: taken anew.
+        if self.recomp_state() == 2 {
+            return false;
         }
         let (start, end) = (self.start as usize, (self.start + self.len) as usize);
         let (from, to) = (address.max(start), (address + len).min(end));
@@ -6299,8 +6373,124 @@ impl Shadow {
         to - from
     }
 
+    /// Shaders write `[address, address + len)` of the copy in a write
+    /// surgical recomp [mem] left undeclared. Where the title's CPU writes
+    /// memory there too, refreshes take only the words the title changed
+    /// from here on (`crate::recomp_mem::keep_stores`): a copy in the card's
+    /// memory as with [`Shadow::keep_stores`]; another against a reference
+    /// of its own, which starts as what the copy holds now (no undeclared
+    /// write has run yet: this is the first one recorded).
+    #[cold]
+    #[inline(never)]
+    fn undeclared_store(&self, address: u64, len: u64) {
+        use crate::recomp_mem::KEEP;
+        use std::sync::atomic::Ordering::Relaxed;
+        /// The longest copy that gets a reference in the PC's memory.
+        const MOST: u64 = 8 << 20;
+        // (A range too long for a generation of its own is looked at again
+        // a second later.)
+        let bgen = crate::recomp_mem::range_bucket_gen(address, len)
+            .unwrap_or_else(|| 1 + crate::recomp_mem::clock_ms() / 1000)
+            & (u64::MAX >> 2);
+        let seen = self.stores.load(Relaxed);
+        if seen == 1 || seen == (bgen << 2) | 2 {
+            return;
+        }
+        if self.place.is_some()
+            || self.gpu_only
+            || self.data.is_null()
+            || !crate::recomp_mem::cpu_written_in(address, len)
+        {
+            self.stores.store((bgen << 2) | 2, Relaxed);
+            return;
+        }
+        if self.card.is_some() {
+            self.changes_only.store(true, Relaxed);
+        } else {
+            if self.len > MOST {
+                self.stores.store((bgen << 2) | 2, Relaxed);
+                return;
+            }
+            let mut reference = self.title_ref.lock().unwrap_or_else(|e| e.into_inner());
+            if reference.is_none() {
+                let mut held = vec![0u8; self.len as usize].into_boxed_slice();
+                // SAFETY: the copy's mapping, all of it.
+                unsafe { std::ptr::copy_nonoverlapping(self.data.cast_const(), held.as_mut_ptr(), held.len()) };
+                *reference = Some(held);
+                KEEP[1].fetch_add(self.len, Relaxed);
+                KEEP[6].fetch_add(self.len, Relaxed);
+            }
+        }
+        if self.stores.swap(1, Ordering::AcqRel) != 1 {
+            KEEP[0].fetch_add(1, Relaxed);
+            KEEP[5].fetch_add(1, Relaxed);
+        }
+    }
+
+    /// [`Shadow::copy`] of a copy outside the card's memory that shaders
+    /// write undeclared ([`Shadow::undeclared_store`]): the words of title
+    /// memory `[from, to)` (inside the buffer) that differ from the
+    /// reference go into the copy and the reference, and no others, so what
+    /// the shaders stored beside them stays. `None`: it has no reference.
+    fn copy_changed(&self, from: usize, to: usize) -> Option<usize> {
+        use crate::recomp_mem::KEEP;
+        use std::sync::atomic::Ordering::Relaxed;
+        thread_local! {
+            static TITLE: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
+        }
+        let start = self.start as usize;
+        let mut reference = self.title_ref.lock().unwrap_or_else(|e| e.into_inner());
+        let reference = reference.as_mut()?;
+        let mut taken = 0u64;
+        TITLE.with_borrow_mut(|title| {
+            title.resize(PAGE, 0);
+            let mut at = from;
+            while at < to {
+                let n = (PAGE - at % PAGE).min(to - at);
+                let title = &mut title[..n];
+                // (Pages that are not there read as zeros.)
+                crate::host::copy_mapped(title.as_mut_ptr(), at as *const u8, n, false);
+                let held = &mut reference[at - start..at - start + n];
+                let runs = word_runs_put(at, title, held);
+                for &(a, len) in &runs {
+                    // SAFETY: inside the copy's mapping (`[from, to)` lies
+                    // in the buffer); only these words are written.
+                    unsafe { std::ptr::copy_nonoverlapping(title.as_ptr().add(a), self.data.add(at - start + a), len) };
+                    self.changed(at - start + a, at - start + a + len);
+                    taken += len as u64;
+                }
+                at += n;
+            }
+        });
+        KEEP[2].fetch_add(1, Relaxed);
+        KEEP[3].fetch_add((to - from) as u64, Relaxed);
+        KEEP[4].fetch_add(taken, Relaxed);
+        Some(to - from)
+    }
+
     /// Copies title memory `[from, to)`, cut to the buffer, into the copy.
     fn copy(&self, from: usize, to: usize) -> usize {
+        if self.stores.load(Ordering::Relaxed) == 1 {
+            let (start, end) = (self.start as usize, (self.start + self.len) as usize);
+            let (from, to) = (from.max(start), to.min(end));
+            if from >= to {
+                return 0;
+            }
+            if self.card.is_some() {
+                // (Its CPU side is the reference: `take`'s way for copies
+                // whose stores are kept; it does not come back here.)
+                if self.changes_only.load(Ordering::Relaxed) {
+                    return self.take(from, to, true);
+                }
+            } else if let Some(n) = self.copy_changed(from, to) {
+                return n;
+            }
+        }
+        self.copy_plain(from, to)
+    }
+
+    /// [`Shadow::copy`] itself.
+    fn copy_plain(&self, from: usize, to: usize) -> usize {
         let (start, end) = (self.start as usize, (self.start + self.len) as usize);
         let (from, to) = (from.max(start), to.min(end));
         // SAFETY: inside the mapping (`from` and `to` are within the buffer).

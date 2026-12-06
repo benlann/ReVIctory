@@ -114,7 +114,13 @@ struct AllocEntry {
     /// / `on_free`). Enables sub-range refresh skipping even inside large
     /// multi-allocation Heap 0/2 buffers and windows.
     synced: bool,
+    /// A number no other registration has had: an address given out again
+    /// is another allocation ([`dedicated_tenant`]).
+    serial: u64,
 }
+
+/// The last [`AllocEntry::serial`] given.
+static SERIAL: AtomicU64 = AtomicU64::new(0);
 
 impl AllocEntry {
     #[inline(always)]
@@ -198,11 +204,12 @@ struct Cached {
     cpu_access: u8,
     heap_bits: u8,
     synced: bool,
+    serial: u64,
     valid: bool,
 }
 
 impl Cached {
-    const EMPTY: Self = Self { start: 0, end: 0, cpu_access: 0, heap_bits: 0, synced: false, valid: false };
+    const EMPTY: Self = Self { start: 0, end: 0, cpu_access: 0, heap_bits: 0, synced: false, serial: 0, valid: false };
 }
 
 #[derive(Clone, Copy)]
@@ -236,6 +243,7 @@ fn cache_lookup(addr: u64, end: u64, epoch: u64) -> Option<AllocEntry> {
                         cpu_access: e.cpu_access,
                         heap_bits: e.heap_bits,
                         synced: e.synced,
+                        serial: e.serial,
                     });
                 }
             }
@@ -259,6 +267,7 @@ fn cache_insert(entry: AllocEntry, epoch: u64) {
             cpu_access: entry.cpu_access,
             heap_bits: entry.heap_bits,
             synced: entry.synced,
+            serial: entry.serial,
             valid: true,
         };
         c.next = (slot + 1) & 7;
@@ -283,7 +292,8 @@ pub extern "system" fn on_alloc(addr: u64, len: u64, cpu_access: u8, heap_bits: 
     };
     crate::finals::written(addr as usize, len as usize);
     let access = cpu_access & 3;
-    let entry = AllocEntry { start: addr, end, cpu_access: access, heap_bits, synced: false };
+    let serial = SERIAL.fetch_add(1, Relaxed) + 1;
+    let entry = AllocEntry { start: addr, end, cpu_access: access, heap_bits, synced: false, serial };
 
     let mut map = ALLOCS.write().unwrap_or_else(|e| e.into_inner());
     let mut removed_any = false;
@@ -372,7 +382,7 @@ pub(crate) fn filter_gpu_write(
     buf_len: u64,
 ) -> WriteFilter {
     let m = MODE.load(Relaxed);
-    if m == 0 || len == 0 || !ANY.load(Acquire) {
+    if m == 0 || len == 0 || !ANY.load(Acquire) || write_filter() == 0 {
         return WriteFilter::KeepWhole;
     }
     let Some(end) = address.checked_add(len) else {
@@ -417,7 +427,9 @@ pub(crate) fn filter_gpu_write(
         if entry.start >= end {
             break;
         }
-        if entry.eligible_no_readback(m, dedicated_buf, buf_start, buf_len) {
+        if entry.eligible_no_readback(m, dedicated_buf, buf_start, buf_len)
+            && (entry.cpu_access == 0 || write_filter() >= 2)
+        {
             let cut_lo = entry.start.max(cursor);
             let cut_hi = entry.end.min(end);
             if cut_lo > cursor {
@@ -456,7 +468,9 @@ fn classify_single(
     buf_len: u64,
     len: u64,
 ) -> WriteFilter {
-    if entry.eligible_no_readback(mode, dedicated_buf, buf_start, buf_len) {
+    if entry.eligible_no_readback(mode, dedicated_buf, buf_start, buf_len)
+        && (entry.cpu_access == 0 || write_filter() >= 2)
+    {
         PERIOD[0].fetch_add(1, Relaxed);
         PERIOD[1].fetch_add(len, Relaxed);
         WriteFilter::SkipAll
@@ -497,6 +511,124 @@ pub(crate) fn is_gpu_only_dedicated(start: u64, len: u64) -> bool {
     } else {
         false
     }
+}
+
+/// Whether a copy whose refreshes are skipped is taken again once the title
+/// has freed its memory and given the same addresses out anew
+/// (`VICTORY_RECOMP_TENANT`, on; `0`: never again, as before).
+///
+/// The skip was decided by "the copy was taken whole once" and "its range
+/// lies in an allocation the title marked GPU-only". The first stayed true
+/// for the copy's life and the second is true again as soon as the next
+/// allocation there is of that kind, so the card went on reading the bytes
+/// of the allocation before (runs play-20261206-114022 and -114212, in a
+/// build that compared the copies whose refresh was skipped with title
+/// memory: 18 copies in three minutes, index lists among them).
+pub(crate) fn tenant_fix() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_RECOMP_TENANT").is_none_or(|v| v != "0"))
+}
+
+/// The registration number of the `cpu_access == 0` allocation that holds
+/// all of `[start, start + len)`; `None`: no such allocation
+/// ([`is_gpu_only_dedicated`] says the same without the number).
+pub(crate) fn dedicated_tenant(start: u64, len: u64) -> Option<u64> {
+    if MODE.load(Relaxed) == 0 || len == 0 || !ANY.load(Acquire) {
+        return None;
+    }
+    let end = start.checked_add(len)?;
+    let epoch = GENERATION.load(Acquire);
+    if let Some(entry) = cache_lookup(start, end, epoch) {
+        return (entry.cpu_access == 0).then_some(entry.serial);
+    }
+    let map = ALLOCS.read().unwrap_or_else(|e| e.into_inner());
+    let hit = map.range(..=start).next_back().and_then(|(_, &e)| (e.end >= end).then_some(e));
+    drop(map);
+    let entry = hit?;
+    cache_insert(entry, epoch);
+    (entry.cpu_access == 0).then_some(entry.serial)
+}
+
+/// Whether a copy shaders write in undeclared writes (those this module
+/// filters) takes from title memory only the words the title changed
+/// (`VICTORY_RECOMP_KEEP_STORES`, on; `0`: the pages written, whole, as
+/// before), where the title's CPU writes the allocation too.
+///
+/// An undeclared write is never copied back, so title memory keeps its old
+/// bytes where the shaders stored; a refresh that takes a written page whole
+/// puts those old bytes over the shaders' (run play-20261206-114022,
+/// compared the same way: 180 such refreshes a second in a dozen buffers,
+/// with surfaces white for single frames; no flashes in runs -121443 and
+/// -122749, with those writes declared again and with this). Declaring
+/// them ([`write_filter`] at 1) costs a snapshot, a comparison and a copy
+/// back of each buffer every frame; taking only the changed words costs a
+/// comparison of the pages the title wrote.
+pub(crate) fn keep_stores() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_RECOMP_KEEP_STORES").is_none_or(|v| v != "0"))
+}
+
+/// Whether the title's CPU writes memory in `[address, address + len)`: an
+/// allocation registered there has `cpu_access & 1`.
+pub(crate) fn cpu_written_in(address: u64, len: u64) -> bool {
+    if len == 0 || !ANY.load(Acquire) {
+        return false;
+    }
+    let Some(end) = address.checked_add(len) else {
+        return false;
+    };
+    let epoch = GENERATION.load(Acquire);
+    if let Some(entry) = cache_lookup(address, end, epoch) {
+        return entry.cpu_access & 1 != 0;
+    }
+    let map = ALLOCS.read().unwrap_or_else(|e| e.into_inner());
+    if let Some((_, &entry)) = map.range(..=address).next_back()
+        && entry.end > address
+    {
+        if entry.cpu_access & 1 != 0 {
+            return true;
+        }
+        if entry.end >= end {
+            drop(map);
+            cache_insert(entry, epoch);
+            return false;
+        }
+    }
+    map.range(address..end).any(|(_, e)| e.cpu_access & 1 != 0)
+}
+
+/// Since the last line: copies that began to take changed words only, the
+/// bytes of the references made for those in the PC's memory, pages taken
+/// that way, bytes compared, bytes that went into the copies; since the
+/// start: copies, reference bytes.
+pub(crate) static KEEP: [AtomicU64; 7] = [const { AtomicU64::new(0) }; 7];
+
+/// Since the last line: copies taken again because their allocation was
+/// registered anew, and their bytes; since the start: copies.
+pub(crate) static TENANT: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+/// Which shader writes are left undeclared (`VICTORY_RECOMP_WRITE_FILTER`):
+/// `2` or unset: what the mode says, as before; `1`: only those into
+/// allocations the title marked GPU-only (`cpu_access == 0`); `0`: none.
+///
+/// An undeclared write holds no refresh off its range and is never copied
+/// back into title memory. Where refreshes of the range still run (an
+/// allocation the title's CPU writes, `cpu_access == 1`), they put title
+/// memory's bytes over what the shaders stored ([`keep_stores`], which is
+/// the answer by default; `1` here is the exact one).
+pub(crate) fn write_filter() -> u8 {
+    static LEVEL: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    *LEVEL.get_or_init(|| match std::env::var("VICTORY_RECOMP_WRITE_FILTER").as_deref().map(str::trim) {
+        Ok("0") => 0,
+        Ok("1") => 1,
+        _ => 2,
+    })
+}
+
+/// Milliseconds since the first call.
+pub(crate) fn clock_ms() -> u64 {
+    static EPOCH: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    EPOCH.get_or_init(std::time::Instant::now).elapsed().as_millis() as u64 + 1
 }
 
 /// Counts one skipped post-init refresh on a dedicated GPU-only buffer.
@@ -709,6 +841,31 @@ pub(crate) fn log_five_seconds(frames: f64) {
     if m == 0 || !ANY.load(Acquire) {
         return;
     }
+    let t = [TENANT[0].swap(0, Relaxed), TENANT[1].swap(0, Relaxed), TENANT[2].load(Relaxed)];
+    if t[0] != 0 {
+        tracing::info!(
+            "surgical recomp [mem]: {} copies taken again in the last 5 s as their allocation was registered anew ({} KB; VICTORY_RECOMP_TENANT={}), {} since the start; shader writes left undeclared: VICTORY_RECOMP_WRITE_FILTER={}",
+            t[0],
+            t[1] >> 10,
+            u8::from(tenant_fix()),
+            t[2],
+            write_filter()
+        );
+    }
+    let k: [u64; 5] = std::array::from_fn(|i| KEEP[i].swap(0, Relaxed));
+    if k.iter().any(|&v| v != 0) {
+        tracing::info!(
+            "surgical recomp [mem]: copies shaders write undeclared in allocations the CPU writes take changed words only (VICTORY_RECOMP_KEEP_STORES={}): {} more in the last 5 s ({} KB of references), {:.1} MB compared and {:.2} MB taken in {} looks; since the start {} copies, {} KB of references",
+            u8::from(keep_stores()),
+            k[0],
+            k[1] >> 10,
+            k[3] as f64 / (1 << 20) as f64,
+            k[4] as f64 / (1 << 20) as f64,
+            k[2],
+            KEEP[5].load(Relaxed),
+            KEEP[6].load(Relaxed) >> 10,
+        );
+    }
     let p: [u64; 12] = std::array::from_fn(|i| PERIOD[i].swap(0, Relaxed));
     let f = frames.max(1.0);
     let lc: [u64; 4] = std::array::from_fn(|i| LIVE_COUNT[i].load(Relaxed));
@@ -820,6 +977,31 @@ mod tests {
                 (0xd5000_3000, 0xd5000_4000),
             ])
         );
+    }
+
+    #[test]
+    fn an_address_given_out_again_is_another_tenant_and_cpu_written_ranges_are_told() {
+        let _g = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        reset(2);
+
+        on_alloc(0xd7000_0000, 0x1000, 0, 1);
+        let first = dedicated_tenant(0xd7000_0000, 0x1000).expect("a GPU-only allocation holds it");
+        assert_eq!(dedicated_tenant(0xd7000_0000, 0x800), Some(first));
+
+        // Freed: nothing there. Given out again: another tenant.
+        on_free(0xd7000_0000);
+        assert_eq!(dedicated_tenant(0xd7000_0000, 0x1000), None);
+        on_alloc(0xd7000_0000, 0x1000, 0, 1);
+        let second = dedicated_tenant(0xd7000_0000, 0x1000).expect("a GPU-only allocation holds it again");
+        assert_ne!(first, second);
+
+        // An allocation the CPU writes is no tenant, and is told as written.
+        on_alloc(0xd7000_1000, 0x1000, 1, 1);
+        assert_eq!(dedicated_tenant(0xd7000_1000, 0x1000), None);
+        assert!(cpu_written_in(0xd7000_1000, 0x10));
+        assert!(!cpu_written_in(0xd7000_0000, 0x1000));
+        // (A range over both.)
+        assert!(cpu_written_in(0xd7000_0800, 0x1000));
     }
 
     #[test]

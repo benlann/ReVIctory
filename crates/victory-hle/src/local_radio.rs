@@ -438,7 +438,7 @@ fn tick_controller(keys: &mut KeyEdges) {
     };
     let (live_radio_stereo, live_conv_stereo, live_voice) = apu::opus_telemetry();
     // Only count live packet-active `DECODE_OPUS` stereo streams (ignores idle pre-allocated slots).
-    let game_radio_active = live_radio_stereo > 0 || audio::radio_stream_active();
+    let game_radio_active = audio::radio_stream_active() || live_conv_stereo > 0;
     // Mono `DECODE_CONVERT_OPUS` carries in-car character dialogue and phone calls.
     let dialogue_active = live_voice > 0;
 
@@ -762,8 +762,6 @@ impl WaveOutDevice {
         }
     }
 
-    fn set_volume(&mut self, pct: u8) {
-    }
 
     fn write_chunk(&mut self, pcm: &[u8]) -> bool {
         let hdr = &mut self.headers[self.slot];

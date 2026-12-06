@@ -3114,6 +3114,51 @@ fn late_exact() -> bool {
     late_stage() > 1
 }
 
+/// The frame each recent submission began in, by its number (a ring).
+const BEGAN_FRAMES: usize = 1024;
+static BEGAN_FRAME: [std::sync::atomic::AtomicU64; BEGAN_FRAMES] = [const { std::sync::atomic::AtomicU64::new(0) }; BEGAN_FRAMES];
+
+/// Whether every submission in the air began at most two frames ago (and
+/// none is so far behind that the ring no longer holds its frame).
+fn flights_young() -> bool {
+    let (started, finished) = submissions();
+    if started <= finished {
+        return true;
+    }
+    if started - finished >= BEGAN_FRAMES as u64 {
+        return false;
+    }
+    let oldest = BEGAN_FRAME[((finished + 1) as usize) % BEGAN_FRAMES].load(Ordering::Relaxed);
+    crate::frame::current().saturating_sub(oldest) <= 2
+}
+
+/// `VICTORY_SWEEP_IN_AIR` (on; `0`: off): with the present sent ahead, the
+/// sweep runs while young flights are in the air ([`flights_young`]) instead
+/// of settling every flight for it every 1.5 s ([`sweep_settle_ms`], left
+/// as the fallback when the flights are not young).
+fn sweep_in_air() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_SWEEP_IN_AIR").is_none_or(|v| v != "0"))
+}
+
+/// How often, with the present sent ahead ([`late_free_present`]), a
+/// submission settles every flight so the sweep can run
+/// (`VICTORY_SWEEP_SETTLE_MS`, 1500; `0`: never, the sweep runs only when
+/// nothing is in the air of itself). The settle waits for the card to run
+/// out of work: at 4K (RX 6800, ~36 ms frames) each one made a frame of
+/// 50-69 ms, a hitch in the frame graph every second and a half, and the
+/// card dropped from 100 to ~97 % busy.
+fn sweep_settle_ms() -> Option<u64> {
+    static MS: OnceLock<u64> = OnceLock::new();
+    let ms = *MS.get_or_init(|| {
+        std::env::var("VICTORY_SWEEP_SETTLE_MS")
+            .ok()
+            .and_then(|v| v.trim().parse().ok())
+            .unwrap_or(1500)
+    });
+    (ms > 0).then_some(ms)
+}
+
 /// Stage 3 of [`late`] (`VICTORY_LATE_WAIT=3`: stage 2, and the present is
 /// no longer a point where flights are settled). The copy to the back
 /// buffer is sent as a flight of its own (`Host::execute_own`, a list of
@@ -7115,7 +7160,14 @@ impl Host {
             }
             sweep();
             SWEPT.store(now_ms(), Ordering::Relaxed);
-        } else if late_free_present() && now_ms() > SWEPT.load(Ordering::Relaxed) + 1500 {
+        } else if late_free_present() && sweep_in_air() && flights_young() {
+            // What the sweep lets go of was used by no list for at least
+            // `IDLE_FRAMES` (4) frames and seconds, and no list holds it;
+            // every flight in the air began at most two frames ago, so none
+            // can name it. No settle, no moment with the card run dry.
+            sweep();
+            SWEPT.store(now_ms(), Ordering::Relaxed);
+        } else if late_free_present() && sweep_settle_ms().is_some_and(|every| now_ms() > SWEPT.load(Ordering::Relaxed) + every) {
             // With the present sent ahead nothing else brings a moment
             // with nothing in the air: one is made for the sweep.
             self.settle(&mut submitted, WHY_SYNC);
@@ -7128,6 +7180,7 @@ impl Host {
         let behind = late && flying();
         stage.next("submit: gathering what to ask about");
         let this_submission = STARTED.fetch_add(1, Ordering::AcqRel) + 1;
+        BEGAN_FRAME[(this_submission as usize) % BEGAN_FRAMES].store(crate::frame::current(), Ordering::Relaxed);
         // The ranges shaders write are counted for it (with the relay).
         crate::shadow::preparing(this_submission);
         let started = std::time::Instant::now();

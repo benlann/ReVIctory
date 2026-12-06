@@ -1024,52 +1024,53 @@ pub fn after(list: &HostList, role: Role, views: &Views) -> bool {
         return false;
     };
     let gd = glass_debug();
-    if gd > 0 {
-        let is_glass_reflect = matches!(role, Role::Reflect(ReflectKind { target: ReflectTarget::Glass, .. }));
-        if ((gd == 1 || gd == 2) && is_glass_reflect) || (gd == 3 && role == Role::UpscaleAlpha) {
-            if views.size[0] > 0 && views.size[1] > 0 {
-                static LOGGED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-                if LOGGED.swap(gd, Ordering::Relaxed) != gd {
-                    tracing::info!(
-                        mode = gd,
-                        ?role,
-                        size = ?views.size,
-                        format = views.format,
-                        "glass stripe debug active (VICTORY_GLASS_DEBUG)"
-                    );
-                }
-                list.keep(&pass.cells);
-                list.keep(&pass.points);
-                list.keep(&pass.stats);
-                list.keep(&pass.skies);
-                list.keep(&pass.extra);
-                let mut words = [0u32; 16];
-                words[6] = views.size[0];
-                words[7] = views.size[1];
-                words[15] = gd;
-                let l = &list.list;
-                unsafe {
-                    uav_barrier(l);
-                    let s = l.quiet();
-                    s.SetComputeRootSignature(&pass.ext_root);
-                    s.SetComputeRoot32BitConstants(0, 16, words.as_ptr().cast(), 0);
-                    s.SetComputeRootDescriptorTable(1, views.depth);
-                    s.SetComputeRootDescriptorTable(2, views.depth);
-                    s.SetComputeRootDescriptorTable(3, views.depth);
-                    s.SetComputeRootDescriptorTable(4, views.image);
-                    s.SetComputeRootDescriptorTable(5, views.image);
-                    s.SetComputeRootUnorderedAccessView(6, pass.cells.GetGPUVirtualAddress());
-                    s.SetComputeRootUnorderedAccessView(7, pass.points.GetGPUVirtualAddress());
-                    s.SetComputeRootUnorderedAccessView(8, pass.stats.GetGPUVirtualAddress());
-                    s.SetComputeRootUnorderedAccessView(9, pass.skies.GetGPUVirtualAddress());
-                    s.SetComputeRootUnorderedAccessView(10, pass.extra.GetGPUVirtualAddress());
-                    s.SetPipelineState(if gd == 3 { &pass.glass_debug_f4 } else { &pass.glass_debug_u32 });
-                    l.Dispatch(views.size[0].div_ceil(8), views.size[1].div_ceil(8), 1);
-                    uav_barrier(l);
-                }
-                return true;
-            }
+    let is_glass_reflect =
+        matches!(role, Role::Reflect(ReflectKind { target: ReflectTarget::Glass, .. }));
+    if gd > 0
+        && (((gd == 1 || gd == 2) && is_glass_reflect) || (gd == 3 && role == Role::UpscaleAlpha))
+        && views.size[0] > 0
+        && views.size[1] > 0
+    {
+        static LOGGED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        if LOGGED.swap(gd, Ordering::Relaxed) != gd {
+            tracing::info!(
+                mode = gd,
+                ?role,
+                size = ?views.size,
+                format = views.format,
+                "glass stripe debug active (VICTORY_GLASS_DEBUG)"
+            );
         }
+        list.keep(&pass.cells);
+        list.keep(&pass.points);
+        list.keep(&pass.stats);
+        list.keep(&pass.skies);
+        list.keep(&pass.extra);
+        let mut words = [0u32; 16];
+        words[6] = views.size[0];
+        words[7] = views.size[1];
+        words[15] = gd;
+        let l = &list.list;
+        unsafe {
+            uav_barrier(l);
+            let s = l.quiet();
+            s.SetComputeRootSignature(&pass.ext_root);
+            s.SetComputeRoot32BitConstants(0, 16, words.as_ptr().cast(), 0);
+            s.SetComputeRootDescriptorTable(1, views.depth);
+            s.SetComputeRootDescriptorTable(2, views.depth);
+            s.SetComputeRootDescriptorTable(3, views.depth);
+            s.SetComputeRootDescriptorTable(4, views.image);
+            s.SetComputeRootDescriptorTable(5, views.image);
+            s.SetComputeRootUnorderedAccessView(6, pass.cells.GetGPUVirtualAddress());
+            s.SetComputeRootUnorderedAccessView(7, pass.points.GetGPUVirtualAddress());
+            s.SetComputeRootUnorderedAccessView(8, pass.stats.GetGPUVirtualAddress());
+            s.SetComputeRootUnorderedAccessView(9, pass.skies.GetGPUVirtualAddress());
+            s.SetComputeRootUnorderedAccessView(10, pass.extra.GetGPUVirtualAddress());
+            s.SetPipelineState(if gd == 3 { &pass.glass_debug_f4 } else { &pass.glass_debug_u32 });
+            l.Dispatch(views.size[0].div_ceil(8), views.size[1].div_ceil(8), 1);
+            uav_barrier(l);
+        }
+        return true;
     }
     if role == Role::UpscaleAlpha {
         return false;

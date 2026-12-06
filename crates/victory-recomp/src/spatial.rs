@@ -567,7 +567,7 @@ mod tests {
 
     #[test]
     fn advance_bitset_scan_matches_bit_by_bit_across_word_and_tail_boundaries() {
-        let mut bits = vec![0u8; 32]; // 256 bits
+        let mut bits = [0u8; 32]; // 256 bits
         let set_positions = [0u32, 1, 7, 8, 63, 64, 65, 130, 199, 250, 255];
         for &p in &set_positions {
             bits[(p >> 3) as usize] |= 1u8 << (p & 7);
@@ -585,3 +585,4 @@ mod tests {
         assert_eq!(unsafe { advance_bitset_scan(bits.as_ptr(), 200, 250) }, None);
     }
 }
+

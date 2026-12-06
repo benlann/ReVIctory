@@ -216,7 +216,7 @@ fn pipeline_banner_initial_state(env_val: Option<&std::ffi::OsStr>, saved_val: O
     if let Some(v) = env_val {
         return !matches!(v.to_string_lossy().trim().to_ascii_lowercase().as_str(), "" | "0" | "off" | "false");
     }
-    saved_val.map_or(true, |v| !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false"))
+    saved_val.is_none_or(|v| !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false"))
 }
 
 fn pipeline_banner_at_start() {
@@ -355,3 +355,4 @@ mod tests {
         feed::set_menu_open(overlay_active());
     }
 }
+

@@ -2689,8 +2689,9 @@ fn set_vehicle_godmode(base: usize, vehicle: usize, on: bool) {
         // SAFETY: verified `FUN_1403ddb40(entity_id)` — read-only ECS component `0x17` lookup.
         unsafe { game::<EntityToComponent>(base, ENTITY_GET_PROOFS_COMPONENT)(id as u32) }
     };
-    if proofs_comp != 0 {
-        if let Some(mask) = peek(proofs_comp + 0x10, 4) {
+    if proofs_comp != 0
+        && let Some(mask) = peek(proofs_comp + 0x10, 4)
+    {
             let next = if on {
                 (mask as u32) | ENTITY_PROOFS_VEHICLE_GODMODE
             } else {
@@ -2698,7 +2699,6 @@ fn set_vehicle_godmode(base: usize, vehicle: usize, on: bool) {
             };
             // SAFETY: verified in `FUN_1403dd960`, `FUN_1405419a0`, `FUN_140fb0180`, and `FUN_143d4e1f0`.
             unsafe { std::ptr::write_volatile((proofs_comp + 0x10) as *mut u32, next) };
-        }
     }
 
     // 2. ECS component 0x15 (`CVehicleDamageableComponent`): part immunity, chassis/tyre flags, per-part enable flags.
@@ -3724,12 +3724,11 @@ fn patch_hail_emitter_for_snow(base: usize, enable: bool) {
 
     let mut guard = HAIL_EMITTER_BACKUP.lock().unwrap_or_else(|e| e.into_inner());
     if enable {
-        if guard.is_none() {
-            if let Some(orig) = read(entry_addr, GPU_STRIDE) {
-                if let Ok(arr) = <[u8; GPU_STRIDE]>::try_from(orig) {
-                    *guard = Some((idx, arr));
-                }
-            }
+        if guard.is_none()
+            && let Some(orig) = read(entry_addr, GPU_STRIDE)
+            && let Ok(arr) = <[u8; GPU_STRIDE]>::try_from(orig)
+        {
+            *guard = Some((idx, arr));
         }
         let scatter: [f32; 4] = [35.0, 35.0, 35.0, 0.0];
         let ones: [f32; 4] = [1.0, 1.0, 1.0, 1.0];
@@ -3741,11 +3740,9 @@ fn patch_hail_emitter_for_snow(base: usize, enable: bool) {
             std::ptr::copy_nonoverlapping(ones.as_ptr(), (entry_addr + 0xa8) as *mut f32, 4);
             std::ptr::write_volatile((entry_addr + 0xd0) as *mut f32, 1.0);
         }
-    } else if let Some((saved_idx, orig)) = guard.take() {
-        if saved_idx == idx {
-            unsafe {
-                std::ptr::copy_nonoverlapping(orig.as_ptr(), entry_addr as *mut u8, GPU_STRIDE);
-            }
+    } else if let Some((_, orig)) = guard.take().filter(|(saved_idx, _)| *saved_idx == idx) {
+        unsafe {
+            std::ptr::copy_nonoverlapping(orig.as_ptr(), entry_addr as *mut u8, GPU_STRIDE);
         }
     }
 }
@@ -4050,9 +4047,7 @@ fn apply_ped_jump_height_scale(base: usize, ped: usize, gz: f32) -> Option<(f32,
         && cur_gs.is_finite()
     {
         let &orig_gs = ORIG_PED_JUMP_GSCALE.get_or_init(|| cur_gs);
-        let next_gs = if restore_exact {
-            orig_gs
-        } else if orig_gs > 0.05 {
+        let next_gs = if restore_exact || orig_gs > 0.05 {
             orig_gs
         } else {
             // `PED_ApplyJumpLaunchVelocity` requires `fVar9 = -g_fWorldGravity * *(cfg + 0x10) < 0.0`.

@@ -15,7 +15,7 @@ use std::time::{Duration, Instant};
 use victory_gpu::overlay::feed::{self, RadioCommand, RadioMode, RadioSnapshot};
 use windows::Win32::Media::Audio::{
     CALLBACK_NULL, HWAVEOUT, WAVE_FORMAT_PCM, WAVE_MAPPER, WAVEFORMATEX, WAVEHDR, waveOutClose,
-    waveOutOpen, waveOutPrepareHeader, waveOutReset, waveOutSetVolume, waveOutUnprepareHeader,
+    waveOutOpen, waveOutPrepareHeader, waveOutReset, waveOutUnprepareHeader,
     waveOutWrite,
 };
 use windows::Win32::Foundation::HWND;
@@ -246,7 +246,6 @@ enum PlayerMsg {
     LoadTrack(PathBuf),
     StopAndClear,
     SetPlaying(bool),
-    SetVolume(u8),
 }
 
 static PLAYER_TX: OnceLock<Mutex<VecDeque<PlayerMsg>>> = OnceLock::new();
@@ -923,11 +922,6 @@ fn audio_worker_main() {
                         && let Some(dev) = device.as_mut()
                     {
                         dev.reset();
-                    }
-                }
-                PlayerMsg::SetVolume(vol) => {
-                    if let Some(dev) = device.as_mut() {
-                        dev.set_volume(vol);
                     }
                 }
             }

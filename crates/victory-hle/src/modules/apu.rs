@@ -96,7 +96,10 @@ fn alloc_stream_slot() -> Option<usize> {
     None
 }
 
-fn record_stream_packet(slot: Option<usize>, kind: u32, channels: u32) {
+fn record_stream_packet(slot: Option<usize>, kind: u32, channels: u32, rms: f32) {
+    if rms < 0.0015 {
+        return;
+    }
     let Some(idx) = slot else { return };
     let now = apu_now_ms().max(2) & 0x0000_FFFF_FFFF_FFFF;
     let packed = ((kind as u64) << 56) | ((channels as u64) << 48) | now;
@@ -374,17 +377,23 @@ fn run(job: Job) {
             }
             Command::Notify => {}
             Command::Process(command) => {
-                if let Some(s) = state.as_ref() {
-                    record_stream_packet(s.slot, kind, s.channels());
-                }
-                match state.as_mut() {
-                Some(s) if kind == DECODE_OPUS => match s.decoder.as_mut() {
-                    Some(d) => process(d, options, &command, &mut result),
-                    None => result.error = INVALID_STREAM,
-                },
-                Some(s) => s.convert(options, chunk, &command, &mut result),
-                None => result.error = INVALID_STREAM,
-            }
+                let slot = state.as_ref().and_then(|s| s.slot);
+                let channels = state.as_ref().map(|s| s.channels()).unwrap_or(1);
+                let rms = match state.as_mut() {
+                    Some(s) if kind == DECODE_OPUS => match s.decoder.as_mut() {
+                        Some(d) => process(d, options, &command, &mut result),
+                        None => {
+                            result.error = INVALID_STREAM;
+                            0.0
+                        }
+                    },
+                    Some(s) => s.convert(options, chunk, &command, &mut result),
+                    None => {
+                        result.error = INVALID_STREAM;
+                        0.0
+                    }
+                };
+                record_stream_packet(slot, kind, channels, rms);
             }
         }
     }
@@ -602,7 +611,7 @@ pub extern "system" fn XApuEnqueueCommand(
 
 /// Decodes one packet into the command's output buffer, keeping the frames
 /// from `first_frame` on, at most `frame_count` of them.
-fn process(decoder: &mut OpusDecoder, options: u32, command: &Process, result: &mut ApuResult) {
+fn process(decoder: &mut OpusDecoder, options: u32, command: &Process, result: &mut ApuResult) -> f32 {
     let channels = decoder.channels();
     let (input, input_length) = (command.input, command.input_length);
     let (output, output_length) = (command.output, command.output_length);
@@ -611,7 +620,7 @@ fn process(decoder: &mut OpusDecoder, options: u32, command: &Process, result: &
     result.output = output;
     if input.is_null() || output.is_null() || input_length == 0 {
         result.error = E_INVALIDARG;
-        return;
+        return 0.0;
     }
     // SAFETY: the title's packet in its connection memory.
     let packet = unsafe { std::slice::from_raw_parts(input, input_length as usize) };
@@ -620,7 +629,7 @@ fn process(decoder: &mut OpusDecoder, options: u32, command: &Process, result: &
         Ok(n) => n,
         Err(_) => {
             result.error = BAD_PACKET;
-            return;
+            return 0.0;
         }
     };
     let first = (command.first_frame as usize).min(decoded);
@@ -649,6 +658,12 @@ fn process(decoder: &mut OpusDecoder, options: u32, command: &Process, result: &
     }
     result.frames = frames as u32;
     result.output_length = bytes as u32;
+    if kept.is_empty() {
+        0.0
+    } else {
+        let sum_sq: f32 = kept.iter().map(|&s| s * s).sum();
+        (sum_sq / kept.len() as f32).sqrt()
+    }
 }
 
 /// An active stream: its Opus decoder (decoding kinds) and its converter
@@ -712,10 +727,10 @@ impl Stream {
     /// from `first_frame` on and at most `frame_count`, or the title's float
     /// PCM) go into the converter, and a whole output of converted frames
     /// comes out once there is one (all there is, with `Flush`).
-    fn convert(&mut self, options: u32, chunk: u32, command: &Process, result: &mut ApuResult) {
+    fn convert(&mut self, options: u32, chunk: u32, command: &Process, result: &mut ApuResult) -> f32 {
         let Some(converter) = &mut self.converter else {
             result.error = INVALID_STREAM;
-            return;
+            return 0.0;
         };
         let channels = converter.channels;
         let chunk = chunk as usize;
@@ -726,7 +741,7 @@ impl Stream {
         result.output = output;
         if input.is_null() || output.is_null() {
             result.error = E_INVALIDARG;
-            return;
+            return 0.0;
         }
         // SAFETY: the title's input in its connection memory.
         let bytes = unsafe { std::slice::from_raw_parts(input, input_length as usize) };
@@ -735,7 +750,7 @@ impl Stream {
                 let mut pcm = vec![0f32; MAX_FRAMES * channels];
                 let Ok(decoded) = decoder.decode(bytes, MAX_FRAMES, &mut pcm) else {
                     result.error = BAD_PACKET;
-                    return;
+                    return 0.0;
                 };
                 let first = (command.first_frame as usize).min(decoded);
                 let count = (decoded - first).min(command.frame_count as usize);
@@ -781,6 +796,7 @@ impl Stream {
             room / channels
         });
         let out: Vec<f32> = converter.output.drain(..give * channels).collect();
+        let rms = if out.is_empty() { 0.0 } else { (out.iter().map(|&s| s * s).sum::<f32>() / out.len() as f32).sqrt() };
         // SAFETY: inside the title's output buffer of `output_length` bytes
         // (checked against `room` above), written as bytes: it need not be
         // aligned.
@@ -820,6 +836,7 @@ impl Stream {
         result.state_data = (left as u64).min(0xffff)
             | ((used_here as u64).min(0xffff) << 16)
             | (kept.min(0xffff) << 48);
+        rms
     }
 }
 

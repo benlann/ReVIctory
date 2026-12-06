@@ -329,6 +329,37 @@ fn hook(hwnd: HWND) {
         wm::SetPropW(hwnd, TITLE_PROC, title as *mut c_void);
         wm::SetWindowLongPtrW(hwnd, wm::GWLP_WNDPROC, window_proc as *const () as isize);
     }
+    detach_ime(hwnd);
+}
+
+/// Detaches the Windows IME from `hwnd` so CJK input methods (Microsoft
+/// Pinyin, Sogou, …) never pop up candidate boxes over the game or take the
+/// keyboard from it. Opt out with `VICTORY_IME_DETACH=0`.
+///
+/// Ported from gamingwithhomie/larp #263 (GPL-3.0-or-later).
+fn detach_ime(hwnd: HWND) {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let enabled = *ENABLED.get_or_init(|| {
+        ime_detach_wanted(std::env::var("VICTORY_IME_DETACH").ok().as_deref())
+    });
+    if !enabled || hwnd.is_null() {
+        return;
+    }
+    #[link(name = "imm32")]
+    unsafe extern "system" {
+        fn ImmAssociateContextEx(hwnd: HWND, himc: *mut c_void, flags: u32) -> i32;
+    }
+    // SAFETY: `hwnd` is a valid window handle on this thread; a null HIMC
+    // with flags 0 detaches the IME from this window only.
+    unsafe {
+        let _ = ImmAssociateContextEx(hwnd, std::ptr::null_mut(), 0);
+    }
+}
+
+/// Whether the switch asks for the IME detach: on unless `VICTORY_IME_DETACH`
+/// is `0`.
+fn ime_detach_wanted(value: Option<&str>) -> bool {
+    value.map(str::trim) != Some("0")
 }
 
 extern "system" fn window_proc(
@@ -348,6 +379,11 @@ extern "system" fn window_proc(
     #[cfg(windows)]
     if let Some(answer) = phone_youtube_message(hwnd, message, wparam, lparam) {
         return answer;
+    }
+    // A CJK input method may re-attach itself whenever the window is focused;
+    // detach it again (a no-op unless `VICTORY_IME_DETACH=0`).
+    if message == wm::WM_SETFOCUS {
+        detach_ime(hwnd);
     }
     // A user close (close button, Alt+F4, window or taskbar menu); a
     // console title never sees one, nor a WM_CLOSE from it.
@@ -928,6 +964,45 @@ mod tests {
         unsafe {
             let n = wm::GetWindowTextW(hwnd, text.as_mut_ptr(), 32);
             assert_eq!(String::from_utf16_lossy(&text[..n as usize]), "Revictory");
+            wm::DestroyWindow(hwnd);
+        }
+    }
+
+    /// The IME detach is on unless the switch says `0`.
+    #[test]
+    fn the_ime_detach_switch_is_on_unless_asked_off() {
+        assert!(ime_detach_wanted(None));
+        assert!(ime_detach_wanted(Some("1")));
+        assert!(ime_detach_wanted(Some("yes")));
+        assert!(!ime_detach_wanted(Some("0")));
+        assert!(!ime_detach_wanted(Some(" 0 ")));
+    }
+
+    /// A hooked window takes focus with the IME detached and still reaches
+    /// the title's procedure (and is destroyed) as before.
+    #[test]
+    fn a_focused_window_still_reaches_the_title_procedure() {
+        let null = std::ptr::null_mut();
+        let hwnd = CreateWindowExW(
+            0,
+            w!("STATIC"),
+            w!("focus"),
+            0,
+            0,
+            0,
+            10,
+            10,
+            null,
+            null,
+            null,
+            std::ptr::null(),
+        );
+        assert!(!hwnd.is_null());
+        // SAFETY: our window, owned by this thread, so the message is handled
+        // before SendMessageW returns.
+        unsafe {
+            wm::SendMessageW(hwnd, wm::WM_SETFOCUS, 0, 0);
+            assert!(!wm::GetPropW(hwnd, TITLE_PROC).is_null());
             wm::DestroyWindow(hwnd);
         }
     }

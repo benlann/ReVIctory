@@ -226,6 +226,7 @@ Useful `-More` overrides:
 | `VICTORY_KBM_GTA = '1'` | PC keyboard + mouse controls on the stand-in pad (`F2`/`` ` `` toggles mouse look; `VICTORY_MOUSE_SENS`, `VICTORY_MOUSE_INVERT_Y`) |
 | `VICTORY_IME_DETACH = '0'` | Keep the Windows IME attached to the game window; unset, the IME is detached so CJK input methods cannot steal input from the title |
 | `VICTORY_D3D12_ADAPTER = 'NVIDIA'` | Select a GPU by index or name substring on multi-GPU systems |
+| `VICTORY_EXIT_GAME = '0'` | Leave the pause menu's **Exit** item to the title (a console reloads the last save); unset, **Exit Game** quits to the desktop instead |
 
 ---
 

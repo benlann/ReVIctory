@@ -595,6 +595,11 @@ pub fn run(
         // (VICTORY_GRAPHICS_MENU, on unless 0).
         // SAFETY: the image stays mapped and nothing of it has run yet.
         unsafe { victory_loader::graphics_menu::apply_asked(image.base(), size) };
+        // The pause menu's Exit Game ends the title as its window's close
+        // button does, not with the scripts' load-last-save (build 1.0.2.1;
+        // VICTORY_EXIT_GAME=0 leaves it to the title).
+        // SAFETY: the image stays mapped and nothing of it has run yet.
+        unsafe { victory_hle::install_exit_game(image.base(), size) };
         // Force-disable RAGE/ROS telemetry submission, 2 MiB telemetrycache.dat
         // creation/encryption, and Breakpad/Backtrace minidump HTTP uploads
         // (VICTORY_DISABLE_TELEMETRY, on unless 0).

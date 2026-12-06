@@ -78,67 +78,55 @@ const MORE_OUTPUT_AVAILABLE: u32 = 4;
 /// The longest Opus packet duration at 48 kHz (120 ms).
 const MAX_FRAMES: usize = 5760;
 
-static ACTIVE_STEREO_OPUS: AtomicU32 = AtomicU32::new(0);
-static ACTIVE_MONO_OPUS: AtomicU32 = AtomicU32::new(0);
-static ACTIVE_VOICE_OPUS: AtomicU32 = AtomicU32::new(0);
-static LAST_STEREO_OPUS_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-static LAST_MONO_OPUS_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-static LAST_VOICE_OPUS_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+const MAX_TRACKED_STREAMS: usize = 64;
+static STREAM_PACKETS: [std::sync::atomic::AtomicU64; MAX_TRACKED_STREAMS] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; MAX_TRACKED_STREAMS];
 
 fn apu_now_ms() -> u64 {
     static START: OnceLock<std::time::Instant> = OnceLock::new();
     START.get_or_init(std::time::Instant::now).elapsed().as_millis() as u64
 }
 
-fn record_stream_delta(kind: u32, channels: u32, delta: i32) {
-    let target = if kind == DECODE_OPUS || kind == DECODE_CONVERT_OPUS {
-        if channels == 2 {
-            Some(&ACTIVE_STEREO_OPUS)
-        } else if kind == DECODE_CONVERT_OPUS {
-            Some(&ACTIVE_VOICE_OPUS)
-        } else {
-            Some(&ACTIVE_MONO_OPUS)
-        }
-    } else {
-        None
-    };
-    if let Some(counter) = target {
-        if delta > 0 {
-            counter.fetch_add(delta as u32, Ordering::Relaxed);
-        } else if delta < 0 {
-            let sub = (-delta) as u32;
-            let _ = counter.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| Some(n.saturating_sub(sub)));
+fn alloc_stream_slot() -> Option<usize> {
+    for (i, slot) in STREAM_PACKETS.iter().enumerate() {
+        if slot.compare_exchange(0, 1, Ordering::Relaxed, Ordering::Relaxed).is_ok() {
+            return Some(i);
         }
     }
+    None
 }
 
-fn record_stream_packet(kind: u32, channels: u32) {
+fn record_stream_packet(slot: Option<usize>, kind: u32, channels: u32) {
+    let Some(idx) = slot else { return };
+    let now = apu_now_ms().max(2) & 0x0000_FFFF_FFFF_FFFF;
+    let packed = ((kind as u64) << 56) | ((channels as u64) << 48) | now;
+    STREAM_PACKETS[idx].store(packed, Ordering::Relaxed);
+}
+
+/// Returns `(live_decode_opus_stereo, live_convert_opus_stereo, live_voice_mono)`.
+pub(crate) fn opus_telemetry() -> (u32, u32, u32) {
     let now = apu_now_ms();
-    if kind == DECODE_OPUS || kind == DECODE_CONVERT_OPUS {
-        if channels == 2 {
-            LAST_STEREO_OPUS_MS.store(now, Ordering::Relaxed);
-        } else if kind == DECODE_CONVERT_OPUS {
-            LAST_VOICE_OPUS_MS.store(now, Ordering::Relaxed);
-        } else {
-            LAST_MONO_OPUS_MS.store(now, Ordering::Relaxed);
+    let mut radio_stereo = 0u32;
+    let mut conv_stereo = 0u32;
+    let mut voice_mono = 0u32;
+    for slot in &STREAM_PACKETS {
+        let v = slot.load(Ordering::Relaxed);
+        if v <= 1 {
+            continue;
+        }
+        let kind = (v >> 56) as u32;
+        let channels = ((v >> 48) & 0xff) as u32;
+        let last_ms = v & 0x0000_FFFF_FFFF_FFFF;
+        let age = now.saturating_sub(last_ms);
+        if kind == DECODE_OPUS && channels == 2 && age < 350 {
+            radio_stereo += 1;
+        } else if kind == DECODE_CONVERT_OPUS && channels == 2 && age < 350 {
+            conv_stereo += 1;
+        } else if kind == DECODE_CONVERT_OPUS && channels == 1 && age < 600 {
+            voice_mono += 1;
         }
     }
-}
-
-/// Returns `(stereo_active, mono_active, voice_active, ms_since_stereo, ms_since_mono, ms_since_voice)`.
-pub(crate) fn opus_telemetry() -> (u32, u32, u32, u64, u64, u64) {
-    let now = apu_now_ms();
-    let ls = LAST_STEREO_OPUS_MS.load(Ordering::Relaxed);
-    let lm = LAST_MONO_OPUS_MS.load(Ordering::Relaxed);
-    let lv = LAST_VOICE_OPUS_MS.load(Ordering::Relaxed);
-    (
-        ACTIVE_STEREO_OPUS.load(Ordering::Relaxed),
-        ACTIVE_MONO_OPUS.load(Ordering::Relaxed),
-        ACTIVE_VOICE_OPUS.load(Ordering::Relaxed),
-        if ls == 0 { u64::MAX } else { now.saturating_sub(ls) },
-        if lm == 0 { u64::MAX } else { now.saturating_sub(lm) },
-        if lv == 0 { u64::MAX } else { now.saturating_sub(lv) },
-    )
+    (radio_stereo, conv_stereo, voice_mono)
 }
 
 #[repr(C)]
@@ -371,7 +359,6 @@ fn run(job: Job) {
                     match Stream::new(kind, channels, start_pitch) {
                         Some(s) => {
                             tracing::debug!(stream, channels, kind, "audio stream activated");
-                            record_stream_delta(kind, channels, 1);
                             *state = Some(s);
                             S_OK
                         }
@@ -379,11 +366,7 @@ fn run(job: Job) {
                     }
                 };
             }
-            Command::Deactivate => {
-                if let Some(s) = state.take() {
-                    record_stream_delta(kind, s.channels(), -1);
-                }
-            }
+            Command::Deactivate => *state = None,
             Command::Reset { decoder_only } => {
                 if let Some(s) = state.as_mut() {
                     s.reset(decoder_only);
@@ -392,7 +375,7 @@ fn run(job: Job) {
             Command::Notify => {}
             Command::Process(command) => {
                 if let Some(s) = state.as_ref() {
-                    record_stream_packet(kind, s.channels());
+                    record_stream_packet(s.slot, kind, s.channels());
                 }
                 match state.as_mut() {
                 Some(s) if kind == DECODE_OPUS => match s.decoder.as_mut() {
@@ -519,13 +502,6 @@ pub extern "system" fn XApuDisconnect(handle: *mut Connection) -> HRESULT {
             return S_OK;
         }
         std::thread::yield_now();
-    }
-    for slot in &connection.shared.streams {
-        if let Ok(guard) = slot.lock()
-            && let Some(s) = guard.as_ref()
-        {
-            record_stream_delta(connection.process, s.channels(), -1);
-        }
     }
     if connection.shared.event != 0 {
         // SAFETY: our event.
@@ -680,6 +656,15 @@ fn process(decoder: &mut OpusDecoder, options: u32, command: &Process, result: &
 struct Stream {
     decoder: Option<OpusDecoder>,
     converter: Option<Converter>,
+    slot: Option<usize>,
+}
+
+impl Drop for Stream {
+    fn drop(&mut self) {
+        if let Some(idx) = self.slot {
+            STREAM_PACKETS[idx].store(0, Ordering::Relaxed);
+        }
+    }
 }
 
 impl Stream {
@@ -703,7 +688,11 @@ impl Stream {
             _ => Some(OpusDecoder::new(48_000, channels).ok()?),
         };
         let converter = (process != DECODE_OPUS).then(|| Converter::new(channels, start_pitch));
-        Some(Stream { decoder, converter })
+        Some(Stream {
+            decoder,
+            converter,
+            slot: alloc_stream_slot(),
+        })
     }
 
     /// Back to as activated: the decoder and the converter, or with

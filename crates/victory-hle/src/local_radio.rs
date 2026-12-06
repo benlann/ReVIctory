@@ -51,6 +51,7 @@ static STARTED: AtomicBool = AtomicBool::new(false);
 static ENABLED: AtomicBool = AtomicBool::new(true);
 static DUCKED: AtomicBool = AtomicBool::new(false);
 static VOLUME_PCT: AtomicU8 = AtomicU8::new(75);
+static EFFECTIVE_VOLUME_PCT: AtomicU8 = AtomicU8::new(75);
 static USER_PAUSED: AtomicBool = AtomicBool::new(false);
 static SHUFFLE: AtomicBool = AtomicBool::new(true);
 static FOLDER_REV: AtomicU64 = AtomicU64::new(1);
@@ -87,6 +88,7 @@ impl RadioState {
         let (enabled, mode, volume, shuffle) = load_config();
         ENABLED.store(enabled, Relaxed);
         VOLUME_PCT.store(volume, Relaxed);
+        EFFECTIVE_VOLUME_PCT.store(volume, Relaxed);
         SHUFFLE.store(shuffle, Relaxed);
         let seed = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -435,19 +437,18 @@ fn tick_controller(keys: &mut KeyEdges) {
     } else {
         false
     };
-    let (opus_stereo, opus_mono, opus_voice, ms_since_stereo, _ms_since_mono, ms_since_voice) = apu::opus_telemetry();
-    // Stereo Opus streams (`channels == 2`) carry GTA radio stations and stereo cutscene music.
-    // Mono `DECODE_OPUS` streams carry world/engine/ambient beds and are ignored so Radio OFF plays normally.
-    let game_radio_active = (opus_stereo > 0 && ms_since_stereo < 450) || audio::radio_stream_active();
-    // Mono `DECODE_CONVERT_OPUS` carries in-car character dialogue (e.g. Jason & Lucia) and phone calls.
-    let dialogue_active = opus_voice > 0 && ms_since_voice < 650;
+    let (live_radio_stereo, live_conv_stereo, live_voice) = apu::opus_telemetry();
+    // Only count live packet-active `DECODE_OPUS` stereo streams (ignores idle pre-allocated slots).
+    let game_radio_active = live_radio_stereo > 0 || audio::radio_stream_active();
+    // Mono `DECODE_CONVERT_OPUS` carries in-car character dialogue and phone calls.
+    let dialogue_active = live_voice > 0;
 
     let mut st = state().lock().unwrap_or_else(|e| e.into_inner());
     st.in_vehicle = in_vehicle;
     st.game_radio_active = game_radio_active;
-    st.opus_stereo = opus_stereo;
-    st.opus_mono = opus_mono;
-    st.opus_voice = opus_voice;
+    st.opus_stereo = live_radio_stereo;
+    st.opus_mono = live_conv_stereo;
+    st.opus_voice = live_voice;
 
     for cmd in feed::take_radio_commands() {
         apply_command(&mut st, cmd);
@@ -468,7 +469,7 @@ fn tick_controller(keys: &mut KeyEdges) {
     if dialogue_active != was_ducked {
         let base_vol = VOLUME_PCT.load(Relaxed);
         let eff_vol = if dialogue_active { (base_vol / 5).max(3) } else { base_vol };
-        send_player(PlayerMsg::SetVolume(eff_vol));
+        EFFECTIVE_VOLUME_PCT.store(eff_vol, Relaxed);
     }
 
     if f10_edge {
@@ -579,6 +580,8 @@ fn apply_command(st: &mut RadioState, cmd: RadioCommand) {
             }
             if new_paused {
                 st.show_toast("Local Radio: Paused");
+            } else if st.mode != RadioMode::Manual && !st.compute_engaged() {
+                st.show_toast("Local Radio: Ready (Paused while GTA Radio active or on foot)");
             } else if let Some(t) = st.current_track() {
                 let title = t.title.clone();
                 st.show_toast(format!("Now Playing: {title}"));
@@ -622,7 +625,7 @@ fn apply_command(st: &mut RadioState, cmd: RadioCommand) {
             let clamped = vol.min(100);
             VOLUME_PCT.store(clamped, Relaxed);
             let eff = if DUCKED.load(Relaxed) { (clamped / 5).max(3) } else { clamped };
-            send_player(PlayerMsg::SetVolume(eff));
+            EFFECTIVE_VOLUME_PCT.store(eff, Relaxed);
             save_config(st);
             st.show_toast(format!("Local Radio Volume: {clamped}%"));
         }
@@ -686,10 +689,8 @@ fn on_track_finished() {
     }
 }
 
-fn perceptual_wave_volume(pct: u8) -> u32 {
-    let norm = (f32::from(pct.min(100)) / 100.0).powi(3) * 0.45;
-    let ch = (norm * 65535.0).round() as u32;
-    (ch << 16) | ch
+fn pcm_gain(pct: u8) -> f32 {
+    (f32::from(pct.min(100)) / 100.0).powi(2) * 0.55
 }
 
 struct WaveOutDevice {
@@ -725,10 +726,6 @@ impl WaveOutDevice {
         if res != 0 {
             tracing::warn!(res, "local radio: waveOutOpen failed");
             return None;
-        }
-        // SAFETY: valid open HWAVEOUT handle.
-        unsafe {
-            let _ = waveOutSetVolume(Some(handle), perceptual_wave_volume(VOLUME_PCT.load(Relaxed)));
         }
         const SLOTS: usize = 8;
         let mut ring = Vec::with_capacity(SLOTS);
@@ -767,10 +764,6 @@ impl WaveOutDevice {
     }
 
     fn set_volume(&mut self, pct: u8) {
-        // SAFETY: valid open HWAVEOUT handle.
-        unsafe {
-            let _ = waveOutSetVolume(Some(self.handle), perceptual_wave_volume(pct));
-        }
     }
 
     fn write_chunk(&mut self, pcm: &[u8]) -> bool {
@@ -779,8 +772,15 @@ impl WaveOutDevice {
         if (hdr.dwFlags & 0x10) != 0 {
             return false;
         }
-        let len = pcm.len().min(16384);
-        self.ring[self.slot][..len].copy_from_slice(&pcm[..len]);
+        let len = (pcm.len().min(16384)) & !1;
+        let dst = &mut self.ring[self.slot][..len];
+        dst.copy_from_slice(&pcm[..len]);
+        let gain = pcm_gain(EFFECTIVE_VOLUME_PCT.load(Relaxed));
+        for pair in dst.chunks_exact_mut(2) {
+            let sample = i16::from_le_bytes([pair[0], pair[1]]) as f32;
+            let scaled = (sample * gain).round().clamp(i16::MIN as f32, i16::MAX as f32) as i16;
+            pair.copy_from_slice(&scaled.to_le_bytes());
+        }
         hdr.dwBufferLength = len as u32;
         // SAFETY: `hdr` was prepared with `waveOutPrepareHeader` and is not currently queued.
         let rc = unsafe {

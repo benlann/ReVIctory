@@ -6936,7 +6936,7 @@ fn radio_tab(ui: &mut egui::Ui, _state: &mut MenuState, _inspector: &mut Inspect
         ui.label(egui::RichText::new(status_label).size(11.0).strong().color(status_col));
         ui.label(
             egui::RichText::new(format!(
-                "  |  APU: Stereo={}  Mono={}  Voice={}",
+                "  |  APU Live: Radio={}  Conv2ch={}  Voice={}",
                 snap.opus_stereo, snap.opus_mono, snap.opus_voice
             ))
             .size(10.5)

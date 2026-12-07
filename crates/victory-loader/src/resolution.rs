@@ -927,88 +927,6 @@ pub unsafe fn write(base: usize, size: usize, site: &Site, code: &[u8]) -> Patch
     Patched::Done
 }
 
-/// The interface laid out as at 4K by its root size, for outputs under 2160
-/// lines (`2160 / height`; `None` at 2160 and above): the UI root size
-/// (+0x1492d7924/28, written with the output size at +0x1de410a) becomes the
-/// output times this (3840x2160 for 2560x1440), and the title draws its
-/// interface into a target of that size and scales it to the output itself.
-/// It takes the place of the `fwui` layout scale ([`ui_scale_for_output`]),
-/// which at 2560x1440 drew the phone screen's content in the top-left two
-/// thirds of the phone and the nearby-missions markers out of place, since
-/// those are not laid out by the root's scale. With the root size the HUD,
-/// the phone, the nearby-missions markers, the pause map and the minimap
-/// were all right by eye at 2560x1440 (2026-12-04).
-pub fn ui_root_scale_for(height: Option<u32>) -> Option<f32> {
-    let h = height.filter(|&h| h < 2160)?;
-    Some(2160.0 / h as f32)
-}
-
-/// With the root size ([`ui_root_scale_for`]) the screen map instance took its size from the UI
-/// root (3840x2160) while the targets it draws into stay at the output size,
-/// so its blips sat off the map, the more the further from its centre
-/// (2026-12-04). These give the map the output size back, as with the title's
-/// own sizes: `+0x1833fe3`/`+0x1833fed` in `+0x1833fd0` (the screen target's
-/// size for the map) read the output height/width (`+0x91ac9fc`/`+0x8fdc560`)
-/// instead of the root's (`+0x92d7928`/`+0x92d7924`), and `+0x2a61641` in
-/// `+0x2a61610` (which rebuilds the map when the sizes differ) asks the UI
-/// root provider's output-size slot (`+0x18`) instead of its root-size slot
-/// (`+0x30`).
-pub const MAP_SIZE_HEIGHT: Site = Site {
-    at: 0x1833fe3,
-    what: "screen map's height from the output, not the UI root",
-    bytes: &[0xc5, 0xf2, 0x2a, 0x0d, 0x3d, 0x39, 0xaa, 0x07],
-};
-/// See [`MAP_SIZE_HEIGHT`].
-pub const MAP_SIZE_WIDTH: Site = Site {
-    at: 0x1833fed,
-    what: "screen map's width from the output, not the UI root",
-    bytes: &[0xc5, 0xfa, 0x2a, 0x05, 0x2f, 0x39, 0xaa, 0x07],
-};
-/// See [`MAP_SIZE_HEIGHT`].
-pub const MAP_SIZE_CHECK: Site = Site {
-    at: 0x2a61641,
-    what: "screen map's size check against the output size",
-    bytes: &[0xff, 0x50, 0x30],
-};
-/// The output size the title keeps (width; the height at `+0x91ac9fc`).
-pub const OUTPUT_WIDTH_KEPT: usize = 0x8fdc560;
-pub const OUTPUT_HEIGHT_KEPT: usize = 0x91ac9fc;
-
-/// `site`'s 8-byte `vcvtsi2ss xmm, xmm, [rip + d]` pointed at `to` instead.
-pub fn repoint_load(site: &Site, to: usize) -> Vec<u8> {
-    let mut c = site.bytes[..4].to_vec();
-    c.extend(rel(to, site.at + 8));
-    c
-}
-
-/// `+0x1de410a..+0x1de4137` in `+0x1de4030`: the UI root size
-/// (+0x1492d7924/28) taken from the output size (or, windowed, +0x134/+0x138).
-pub const UI_ROOT_SITE: Site = Site {
-    at: 0x1de410a,
-    what: "UI root size (the UI's layout size)",
-    bytes: &[
-        0x48, 0x8d, 0x86, 0x34, 0x01, 0x00, 0x00, 0x48, 0x81, 0xc6, 0x38, 0x01, 0x00, 0x00, 0x80, 0x3d, 0xd5, 0xf7, 0xb5,
-        0x08, 0x00, 0x49, 0x0f, 0x44, 0xc7, 0x49, 0x0f, 0x44, 0xf6, 0x8b, 0x00, 0x89, 0x05, 0xf5, 0x37, 0x4f, 0x07, 0x8b,
-        0x06, 0x89, 0x05, 0xf1, 0x37, 0x4f, 0x07,
-    ],
-};
-/// The UI root size the title keeps.
-pub const UI_ROOT_SIZE: usize = 0x92d7924;
-
-/// What goes at [`UI_ROOT_SITE`]: the root size stored as `width` x
-/// `height`, the rest `nop` (the same length).
-pub fn ui_root_code(width: u32, height: u32) -> Vec<u8> {
-    let mut c = Vec::new();
-    for (i, v) in [width, height].into_iter().enumerate() {
-        // mov dword [rip + d], imm32 (10 bytes; d from the next instruction)
-        c.extend([0xc7, 0x05]);
-        c.extend(rel(UI_ROOT_SIZE + 4 * i, UI_ROOT_SITE.at + c.len() + 8));
-        c.extend(v.to_le_bytes());
-    }
-    c.resize(UI_ROOT_SITE.bytes.len(), 0x90);
-    c
-}
-
 /// Applies what the switches ask for; a line each in the log and on
 /// standard output.
 ///
@@ -1057,16 +975,6 @@ pub unsafe fn apply_asked(base: usize, size: usize, allow_upscaler_override: boo
         if is_non_16_9(w, h) {
             patch_aspect = true;
         }
-        let root_scale = if own_interface { None } else { ui_root_scale_for(Some(h)) };
-        if let Some(rs) = root_scale {
-            let (rw, rh) = ((w as f32 * rs).round() as u32 & !1, (h as f32 * rs).round() as u32 & !1);
-            asked.push((&UI_ROOT_SITE, ui_root_code(rw, rh), format!("{rw}x{rh}")));
-            asked.push((&MAP_SIZE_HEIGHT, repoint_load(&MAP_SIZE_HEIGHT, OUTPUT_HEIGHT_KEPT), "output height".into()));
-            asked.push((&MAP_SIZE_WIDTH, repoint_load(&MAP_SIZE_WIDTH, OUTPUT_WIDTH_KEPT), "output width".into()));
-            asked.push((&MAP_SIZE_CHECK, vec![0xff, 0x50, 0x18], "output-size slot".into()));
-        }
-        let map_own_interface = own_interface;
-        let own_interface = own_interface || root_scale.is_some();
         if !own_interface
             && let Some(ui_scale) = ui_scale_for_output(w, h)
         {
@@ -1092,7 +1000,7 @@ pub unsafe fn apply_asked(base: usize, size: usize, allow_upscaler_override: boo
                 tracing::warn!("resolution: skipping UI scale patches (one or more fwui root sites differ)");
             }
         }
-        if !map_own_interface
+        if !own_interface
             && let Some((inv_scale, off_x, off_y)) = map_cursor_ui_transform(w, h)
         {
             // SAFETY: caller guarantees the image of `size` bytes at `base` is mapped.
@@ -1154,39 +1062,6 @@ pub unsafe fn apply_asked(base: usize, size: usize, allow_upscaler_override: boo
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    /// The two stores land on the title's root size, the block keeps its
-    /// length, and the bytes replaced are the title's two stores to it.
-    #[test]
-    fn the_map_size_loads_move_from_the_root_to_the_output() {
-        let disp = |site: &Site, code: &[u8]| (site.at + 8) as i64 + i64::from(i32::from_le_bytes(code[4..8].try_into().unwrap()));
-        // The title's: the root size.
-        assert_eq!(disp(&MAP_SIZE_HEIGHT, MAP_SIZE_HEIGHT.bytes), (UI_ROOT_SIZE + 4) as i64);
-        assert_eq!(disp(&MAP_SIZE_WIDTH, MAP_SIZE_WIDTH.bytes), UI_ROOT_SIZE as i64);
-        // Ours: the output size, same instruction otherwise.
-        let h = repoint_load(&MAP_SIZE_HEIGHT, OUTPUT_HEIGHT_KEPT);
-        let w = repoint_load(&MAP_SIZE_WIDTH, OUTPUT_WIDTH_KEPT);
-        assert_eq!(disp(&MAP_SIZE_HEIGHT, &h), OUTPUT_HEIGHT_KEPT as i64);
-        assert_eq!(disp(&MAP_SIZE_WIDTH, &w), OUTPUT_WIDTH_KEPT as i64);
-        assert_eq!(h, [0xc5, 0xf2, 0x2a, 0x0d, 0x11, 0x8a, 0x97, 0x07]);
-        assert_eq!(w, [0xc5, 0xfa, 0x2a, 0x05, 0x6b, 0x85, 0x7a, 0x07]);
-    }
-
-    #[test]
-    fn the_ui_root_stores_land_on_the_root_size() {
-        let c = ui_root_code(3840, 2160);
-        assert_eq!(c.len(), UI_ROOT_SITE.bytes.len());
-        for (i, start) in [0usize, 10].into_iter().enumerate() {
-            assert_eq!(c[start..start + 2], [0xc7, 0x05]);
-            let disp = i64::from(i32::from_le_bytes(c[start + 2..start + 6].try_into().unwrap()));
-            assert_eq!((UI_ROOT_SITE.at + start + 10) as i64 + disp, (UI_ROOT_SIZE + 4 * i) as i64);
-        }
-        assert!(c[20..].iter().all(|&b| b == 0x90));
-        let b = UI_ROOT_SITE.bytes;
-        let store = |op_end: usize| (UI_ROOT_SITE.at + op_end) as i64 + i64::from(i32::from_le_bytes(b[op_end - 4..op_end].try_into().unwrap()));
-        assert_eq!(store(37), UI_ROOT_SIZE as i64);
-        assert_eq!(store(45), (UI_ROOT_SIZE + 4) as i64);
-    }
 
     #[test]
     fn switches_parse() {
